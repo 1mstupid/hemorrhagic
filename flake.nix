@@ -69,6 +69,10 @@
         pkgs.unzip
         pkgs.autoPatchelfHook
       ];
+      appendRunpaths = [
+        "${lib.getLib pkgs.vulkan-loader}/lib"
+        "/run/opengl-driver/lib"
+      ];
       buildInputs = [
         pkgs.stdenv.cc.cc.lib
         pkgs.vulkan-loader
@@ -253,6 +257,7 @@
         if [ -z "\''${VK_DRIVER_FILES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then
           export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json
         fi
+        export LD_LIBRARY_PATH="${lib.getLib pkgs.vulkan-loader}/lib:/run/opengl-driver/lib\''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
         exec "$out/bin/.hemorrhagic-unwrapped" "\$@"
         EOF
         chmod +x "$out/bin/hemorrhagic"
