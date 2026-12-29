@@ -1,0 +1,106 @@
+namespace hemorrhagic
+
+// Sub-millisecond Unix-domain socket IPC for resident `hemorrhagic daemon` mode.
+// Socket lives at `$XDG_RUNTIME_DIR/hemorrhagic.sock` (fallback `/tmp/hemorrhagic.sock`)
+// with `0o600` owner-only permissions.
+
+@derive(Copy, Eq, Show)
+pub enum IpcCmd {
+    Toggle
+    Show
+    Hide
+    Reload
+    Quit
+}
+
+pub fn ipc_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
+        return "${dir}/hemorrhagic.sock"
+    }
+    "/tmp/hemorrhagic.sock"
+}
+
+pub fn parse_ipc_cmd(raw: str) -> Option<IpcCmd> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    match t {
+        "toggle" => .Some(.Toggle)
+        "show" => .Some(.Show)
+        "hide" => .Some(.Hide)
+        "reload" => .Some(.Reload)
+        "quit" => .Some(.Quit)
+        _ => .None
+    }
+}
+
+// Client side: sends one command line to the running daemon and waits for an "ok" ack.
+// Returns `true` if the daemon handled it, `false` if no live daemon is listening.
+pub fn send_ipc_command(path: str, cmd: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => return false }
+    let line = "${cmd}\n"
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(line).view_of())?
+        let ack = std.bytes.Bytes.with_capacity(16u64)
+        let _ = std.sys.Net.recv_upto(fd, mut ack, 16u64)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Net.close_quiet(move fd)
+    sent
+}
+
+// Daemon side: removes any stale dead socket and binds a fresh `0o600` non-blocking listener.
+pub fn bind_ipc_listener(path: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    // If a live daemon already owns the socket, refuse to clobber it.
+    if send_ipc_command(path, "ping") {
+        return .None
+    }
+    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    let listener = std.sys.Unix.listen_with_mode(path, 8i32, 384u32) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    .Some(move listener)
+}
+
+// Drains all queued client connections on the non-blocking listener, returning the latest command.
+pub fn drain_ipc_commands(listener: std.os.Fd) -> Option<IpcCmd> needs { std.sys.Net } {
+    let last: Option<IpcCmd> = .None
+    for _i in 0..16u64 {
+        let conn = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => break
+        }
+        let buf = std.bytes.Bytes.with_capacity(64u64)
+        let _ = try {
+            let _ = std.sys.Net.recv_upto(conn, mut buf, 64u64)?
+            std.sys.Net.send(conn, b"ok\n")?
+        } catch {
+            std.sys.IoError { .. } => ()
+        }
+        std.sys.Net.close_quiet(move conn)
+        let txt = buf.to_str() catch { std.Malformed { .. } => "" }
+        if parse_ipc_cmd(txt) is .Some(cmd) {
+            last = .Some(cmd)
+        }
+    }
+    last
+}
+
+test "parse_ipc_cmd parses all daemon commands" {
+    assert parse_ipc_cmd("toggle\n") is .Some(.Toggle)
+    assert parse_ipc_cmd("SHOW") is .Some(.Show)
+    assert parse_ipc_cmd("hide") is .Some(.Hide)
+    assert parse_ipc_cmd("reload") is .Some(.Reload)
+    assert parse_ipc_cmd("quit") is .Some(.Quit)
+    assert parse_ipc_cmd("ping") is .None
+}

@@ -1,0 +1,295 @@
+namespace hemorrhagic
+
+// Execution actions for Hemorrhagic: detached app launch, Hyprland window focus/close,
+// Helium CDP tab switch/close + automatic Helium focus on http(s) links,
+// terminal/nvim launch, and Wayland clipboard yank.
+
+priv fn shell_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte(39u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn spawn_detached(shell_line: str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "sh"
+        args: ["-c", "nohup ${shell_line} >/dev/null 2>&1 &"]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 2000000000u64
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}
+
+priv fn clean_hex_addr(addr: str) -> str {
+    let s = if addr.starts_with("0x") { addr[2..addr.len()].clone() } else { addr.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if ok { out.push_byte(b) }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn focus_hypr_window(hex_addr: str) needs { std.sys.Process } {
+    let hex = clean_hex_addr(hex_addr)
+    if hex.is_empty() { return }
+    let lua = "hl.dispatch(hl.dsp.focus({ window = \"address:0x${hex}\" }))"
+    let cmd = std.sys.Command {
+        program: "hyprctl"
+        args: ["eval", lua]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 1000000000u64
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}
+
+pub fn close_hypr_window(hex_addr: str) needs { std.sys.Process } {
+    let hex = std.text.ascii_lower_str(clean_hex_addr(hex_addr))
+    if hex.is_empty() { return }
+    let lua = "for _,w in pairs(hl.get_windows()) do if tostring(w.address):gsub(\"^0x\",\"\"):lower() == \"${hex}\" then hl.dispatch(hl.dsp.window.close({ window = w })) break end end"
+    let cmd = std.sys.Command {
+        program: "hyprctl"
+        args: ["eval", lua]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 1000000000u64
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}
+
+pub fn focus_helium_window(windows: [Entry], hint_title: str) needs { std.sys.Process } {
+    let needle = std.text.ascii_lower_str(hint_title.trim())
+    let fallback_hex = ""
+    for w in windows {
+        let cls = std.text.ascii_lower_str(w.extra)
+        if cls == "helium" || cls == "net.imput.helium" || cls.contains("helium") {
+            if fallback_hex.is_empty() {
+                fallback_hex = w.value.clone()
+            }
+            if !needle.is_empty() && std.text.ascii_lower_str(w.title).contains(needle) {
+                focus_hypr_window(w.value)
+                return
+            }
+        }
+    }
+    if !fallback_hex.is_empty() {
+        focus_hypr_window(fallback_hex)
+        return
+    }
+    // Live Hyprland fallback in case Helium opened after the last window snapshot.
+    let lua = "for _,w in pairs(hl.get_windows()) do local c = tostring(w.class or \"\"):lower(); if c == \"helium\" or c == \"net.imput.helium\" or c:find(\"helium\", 1, true) then hl.dispatch(hl.dsp.focus({ window = w })) break end end"
+    let cmd = std.sys.Command {
+        program: "hyprctl"
+        args: ["eval", lua]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 1000000000u64
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}
+
+priv fn helium_bin_exists() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/run/current-system/sw/bin/helium") catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Opens a URL as fast as possible:
+//   1. For http(s) when Helium is running with CDP: native TCP `PUT /json/new?<url>` (~3-8ms)
+//      + Hyprland focus — skips `xdg-open`, `xdg-mime` (~250ms), bash wrapper, and 2nd Chromium startup.
+//   2. Fallback when Helium is closed: invokes `/run/current-system/sw/bin/helium` directly
+//      (skipping `xdg-open`'s ~300ms lookup overhead), or `xdg-open` for non-http(s) / other systems.
+pub fn open_url_and_focus_helium(url: str, idx: Index) needs { std.sys.Process, std.sys.Net, std.sys.Fs } {
+    let low = std.text.ascii_lower_str(url.trim())
+    let is_http = low.starts_with("http://") || low.starts_with("https://")
+    if is_http {
+        if cdp_open_url(idx.cdp_port, url) {
+            focus_helium_window(idx.windows.view_of(), "")
+            return
+        }
+        let q = shell_quote(url)
+        if helium_bin_exists() {
+            spawn_detached("/run/current-system/sw/bin/helium ${q}")
+        } else {
+            spawn_detached("xdg-open ${q}")
+        }
+        if idx.windows.len() > 0u64 {
+            for w in idx.windows {
+                let cls = std.text.ascii_lower_str(w.extra)
+                if cls == "helium" || cls == "net.imput.helium" || cls.contains("helium") {
+                    focus_hypr_window(w.value)
+                    return
+                }
+            }
+        }
+        return
+    }
+    let q = shell_quote(url)
+    spawn_detached("xdg-open ${q}")
+}
+
+pub fn close_helium_tab(cdp_port: u64, tab_id: str) needs { std.sys.Net } {
+    let _ = cdp_close_tab(cdp_port, tab_id)
+}
+
+pub fn open_in_editor(path: str) needs { std.sys.Process } {
+    if path.is_empty() { return }
+    let q = shell_quote(path)
+    spawn_detached("ghostty +new-window -e nvim ${q}")
+}
+
+pub fn open_in_terminal(path: str, is_dir: bool) needs { std.sys.Process } {
+    if path.is_empty() { return }
+    let dir = if is_dir { path.clone() } else { parent_of(path) }
+    let q = shell_quote(dir)
+    spawn_detached("ghostty +new-window --working-directory=${q}")
+}
+
+pub fn copy_to_clipboard(text: str) needs { std.sys.Process } {
+    if text.is_empty() { return }
+    let q = shell_quote(text)
+    spawn_detached("printf '%s' ${q} | wl-copy")
+}
+
+pub fn entry_copy_value(e: Entry) -> str {
+    match e.kind {
+        .File => e.value.clone()
+        .Dir => e.value.clone()
+        .Bookmark => e.value.clone()
+        .Web => e.value.clone()
+        .Shell => e.value.clone()
+        .Action => e.value.clone()
+        .Ophelia => e.value.clone()
+        .Calc => e.value.clone()
+        .Music => if !e.extra.is_empty() { "${e.extra} - ${e.title}" } else { e.title.clone() }
+        .Tab => if !e.extra.is_empty() { e.extra.clone() } else { e.title.clone() }
+        .Window => e.title.clone()
+        .App => e.value.clone()
+    }
+}
+
+pub fn activate_entry(e: Entry, shift_pressed: bool, ctrl_pressed: bool, idx: Index) needs { std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Env } {
+    match e.kind {
+        .App => {
+            if e.extra == "terminal" {
+                let q = shell_quote(e.value)
+                spawn_detached("ghostty +new-window -e sh -c ${q}")
+            } else {
+                spawn_detached(e.value)
+            }
+        }
+        .Window => {
+            focus_hypr_window(e.value)
+        }
+        .Tab => {
+            let _ = cdp_activate_tab(idx.cdp_port, e.value)
+            focus_helium_window(idx.windows.view_of(), e.title)
+        }
+        .Bookmark => {
+            open_url_and_focus_helium(e.value, idx)
+        }
+        .Web => {
+            if shift_pressed && !e.extra.is_empty() {
+                let fb = fallback_search(e.extra)
+                open_url_and_focus_helium(fb.url, idx)
+            } else {
+                open_url_and_focus_helium(e.value, idx)
+            }
+        }
+        .Music => {
+            if ctrl_pressed {
+                if !mpd_queue_add(e.value) {
+                    let q = shell_quote(e.value)
+                    spawn_detached("mpc -q add ${q}")
+                }
+            } else if shift_pressed {
+                if !mpd_queue_next(e.value) {
+                    let q = shell_quote(e.value)
+                    spawn_detached("mpc -q insert ${q} || mpc -q add ${q}")
+                }
+            } else {
+                if !mpd_play_track(e.value) {
+                    let q = shell_quote(e.value)
+                    spawn_detached("mpc -q insert ${q} && mpc -q next && mpc -q play")
+                }
+            }
+        }
+        .Action => {
+            if e.value.starts_with("internal:") {
+                ()
+            } else if e.value.starts_with("mpd:") {
+                let act = e.value[4..e.value.len()].clone()
+                if !mpd_control(act) {
+                    let q = shell_quote(act)
+                    spawn_detached("mpc -q ${q}")
+                }
+            } else {
+                spawn_detached(e.value)
+            }
+        }
+        .Ophelia => {
+            let qs_dir = if idx.home.is_empty() { "/home/waltz/Projects/quickshell" } else { "${idx.home}/Projects/quickshell" }
+            let qdir = shell_quote(qs_dir)
+            if e.value.is_empty() {
+                spawn_detached("quickshell -p ${qdir} ipc call ophelia toggle")
+            } else {
+                let qp = shell_quote(e.value)
+                if shift_pressed {
+                    spawn_detached("quickshell -p ${qdir} ipc call ophelia ask ${qp}")
+                } else {
+                    spawn_detached("quickshell -p ${qdir} ipc call ophelia ask ${qp} && quickshell -p ${qdir} ipc call ophelia open")
+                }
+            }
+        }
+        .Calc => {
+            copy_to_clipboard(e.value)
+        }
+        .File => {
+            if shift_pressed {
+                open_in_terminal(e.value, false)
+            } else {
+                let q = shell_quote(e.value)
+                spawn_detached("xdg-open ${q}")
+            }
+        }
+        .Dir => {
+            if shift_pressed {
+                open_in_terminal(e.value, true)
+            } else {
+                let q = shell_quote(e.value)
+                spawn_detached("xdg-open ${q}")
+            }
+        }
+        .Shell => {
+            spawn_detached(e.value)
+        }
+    }
+}

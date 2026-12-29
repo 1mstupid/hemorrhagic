@@ -1,0 +1,616 @@
+namespace hemorrhagic
+
+// Zero-subprocess native loopback TCP/Unix clients for:
+//   - Helium Browser CDP (`127.0.0.1:<port>`): <1ms tab list, ~3ms instant URL open (`PUT /json/new`),
+//     tab activate, and tab close — eliminating the ~393ms `xdg-open` + `xdg-mime` + bash wrapper stall.
+//   - MPD (`127.0.0.1:6600` or `$MPD_HOST` / `$MPD_PORT`): ~10ms library index (`listallinfo`)
+//     and ~0.5ms atomic play / queue-next / queue-add / playback toggles.
+
+// ── Byte Scanning Helpers ────────────────────────────────────────────────────
+
+priv fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 || start + nn > hn { return .None }
+    let limit = hn - nn + 1u64
+    let i = start
+    while i < limit {
+        let j: u64 = 0u64
+        while j < nn && hay[i + j] == needle[j] {
+            j += 1u64
+        }
+        if j == nn { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ends_with_bytes(hay: [u8], suffix: [u8]) -> bool {
+    let hn = hay.len()
+    let sn = suffix.len()
+    if sn > hn { return false }
+    let off = hn - sn
+    for i in 0..sn {
+        if hay[off + i] != suffix[i] { return false }
+    }
+    true
+}
+
+priv fn tcp_connect_local(port: u16, timeout_ms: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f000001u32 }
+        port
+    }
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64()
+        nsec: ((timeout_ms % 1000u64) * 1000000u64).to_i64()
+    }
+    let fd = std.sys.Net.connect(addr, .Some(ts)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(move fd)
+}
+
+// ── Native Helium CDP HTTP/1.1 Client ────────────────────────────────────────
+
+// Sanitizes a URL for placement in an HTTP/1.1 request-target (`PUT /json/new?<url>`):
+// preserves URL delimiters (`:/?#[]@!$&'()*+,;=-._~%`) while percent-encoding spaces,
+// control characters, non-ASCII bytes, and delimiters disallowed in HTTP request lines.
+pub fn cdp_sanitize_url_for_request(url: str) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(url.len() + 16u64)
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            continue
+        }
+        let needs_enc = b <= 32u8 || b >= 127u8
+            || b == 34u8 || b == 60u8 || b == 62u8
+            || b == 92u8 || b == 94u8 || b == 96u8
+            || b == 123u8 || b == 124u8 || b == 125u8
+        if needs_enc {
+            out.push_byte(37u8)
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub struct HttpHead {
+    pub status: u16
+    pub content_len: Option<u64>
+    pub chunked: bool
+}
+
+pub fn parse_http_head(head_str: str) -> HttpHead {
+    let status: u16 = 0u16
+    let content_len: Option<u64> = .None
+    let chunked = false
+    let first = true
+    for line in head_str.lines() {
+        let t = line.trim()
+        if first {
+            first = false
+            let sp1 = t.find(" ") catch { NotFound {} => continue }
+            let rest = t[(sp1 + 1u64)..t.len()].trim_start()
+            let sp2 = rest.find(" ") catch { NotFound {} => rest.len() }
+            let code_str = rest[0..sp2].trim()
+            let code = std.num.parse_u64(code_str) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if code <= 999u64 { status = code.to_u16() }
+            continue
+        }
+        let low = std.text.ascii_lower_str(t)
+        if low.starts_with("content-length:") {
+            let val = t[15..t.len()].trim()
+            let n = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => continue
+                std.Overflow { .. } => continue
+            }
+            content_len = .Some(n)
+        } else if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+            chunked = true
+        }
+    }
+    HttpHead { status, content_len, chunked }
+}
+
+priv fn bytes_slice_to_str(data: [u8], start: u64, end: u64) -> str {
+    let stop = if end > data.len() { data.len() } else { end }
+    if start >= stop { return "" }
+    let out = std.bytes.Bytes.with_capacity(stop - start)
+    for i in start..stop {
+        out.push_byte(data[i])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn cdp_http_request(port: u64, method: str, req_path: str, timeout_ms: u64) -> Option<(u16, str)> needs { std.sys.Net } {
+    if port == 0u64 || port > 65535u64 { return .None }
+    let .Some(fd) = tcp_connect_local(port.to_u16(), timeout_ms) else { return .None }
+
+    let req = "${method} ${req_path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let hdr_parsed = false
+    let body_start: u64 = 0u64
+    let head = HttpHead { status: 0u16, content_len: .None, chunked: false }
+    let max_bytes: u64 = 4194304u64
+
+    loop {
+        if buf.len() >= max_bytes { break }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 16384u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        let view = buf.view_of()
+        if !hdr_parsed {
+            if find_bytes_from(view, b"\r\n\r\n", 0u64) is .Some(pos) {
+                let hdr_str = bytes_slice_to_str(view, 0u64, pos)
+                head = parse_http_head(hdr_str)
+                body_start = pos + 4u64
+                hdr_parsed = true
+            }
+        }
+        if hdr_parsed {
+            if head.content_len is .Some(cl) {
+                if view.len() >= body_start + cl { break }
+            } else if head.chunked {
+                if ends_with_bytes(view, b"\r\n0\r\n\r\n") || (view.len() == body_start + 5u64 && ends_with_bytes(view, b"0\r\n\r\n")) {
+                    break
+                }
+            }
+        }
+    }
+
+    std.sys.Net.close_quiet(move fd)
+    if !hdr_parsed || head.status == 0u16 { return .None }
+    let view = buf.view_of()
+    let body_end = if head.content_len is .Some(cl) {
+        let target = body_start + cl
+        if target < view.len() { target } else { view.len() }
+    } else {
+        view.len()
+    }
+    let body = bytes_slice_to_str(view, body_start, body_end)
+    .Some((head.status, move body))
+}
+
+pub fn cdp_list_tabs_raw(port: u64) -> Option<(str, u64)> needs { std.sys.Net } {
+    if cdp_http_request(port, "GET", "/json/list", 250u64) is .Some((st, body)) {
+        if st >= 200u16 && st < 300u16 {
+            return .Some((move body, port))
+        }
+    }
+    if port != 9222u64 {
+        if cdp_http_request(9222u64, "GET", "/json/list", 250u64) is .Some((st, body)) {
+            if st >= 200u16 && st < 300u16 {
+                return .Some((move body, 9222u64))
+            }
+        }
+    }
+    .None
+}
+
+// Opens a URL directly as a new foreground tab in the already-running Helium instance
+// via Chromium DevTools Protocol (`PUT /json/new?<url>`), completing in ~3-8ms.
+pub fn cdp_open_url(port: u64, url: str) -> bool needs { std.sys.Net } {
+    let safe = cdp_sanitize_url_for_request(url)
+    if safe.is_empty() { return false }
+    let path = "/json/new?${safe}"
+    if cdp_http_request(port, "PUT", path, 350u64) is .Some((st, _)) {
+        if st >= 200u16 && st < 300u16 { return true }
+    }
+    if port != 9222u64 {
+        if cdp_http_request(9222u64, "PUT", path, 350u64) is .Some((st, _)) {
+            if st >= 200u16 && st < 300u16 { return true }
+        }
+    }
+    false
+}
+
+pub fn cdp_activate_tab(port: u64, tab_id: str) -> bool needs { std.sys.Net } {
+    if tab_id.is_empty() { return false }
+    let path = "/json/activate/${tab_id}"
+    if cdp_http_request(port, "GET", path, 300u64) is .Some((st, _)) {
+        return st >= 200u16 && st < 300u16
+    }
+    false
+}
+
+pub fn cdp_close_tab(port: u64, tab_id: str) -> bool needs { std.sys.Net } {
+    if tab_id.is_empty() { return false }
+    let path = "/json/close/${tab_id}"
+    if cdp_http_request(port, "GET", path, 300u64) is .Some((st, _)) {
+        return st >= 200u16 && st < 300u16
+    }
+    false
+}
+
+// ── Native MPD Protocol Client (127.0.0.1:6600 or $MPD_HOST) ─────────────────
+
+pub fn mpd_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 { continue }
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn format_duration(secs: u64) -> str {
+    if secs == 0u64 { return "" }
+    let h = secs / 3600u64
+    let m = (secs % 3600u64) / 60u64
+    let s = secs % 60u64
+    let ss = if s < 10u64 { "0${s}" } else { "${s}" }
+    if h > 0u64 {
+        let mm = if m < 10u64 { "0${m}" } else { "${m}" }
+        "${h}:${mm}:${ss}"
+    } else {
+        "${m}:${ss}"
+    }
+}
+
+priv fn mpd_last_line_kind(view: [u8]) -> u8 {
+    // Returns 0 = incomplete, 1 = OK\n, 2 = ACK ...\n
+    let n = view.len()
+    if n < 3u64 || view[n - 1u64] != 10u8 { return 0u8 }
+    let ls = n - 1u64
+    while ls > 0u64 && view[ls - 1u64] != 10u8 {
+        ls -= 1u64
+    }
+    let line_len = n - ls
+    if line_len == 3u64 && view[ls] == 79u8 && view[ls + 1u64] == 75u8 && view[ls + 2u64] == 10u8 {
+        return 1u8
+    }
+    if line_len >= 5u64
+        && view[ls] == 65u8 && view[ls + 1u64] == 67u8
+        && view[ls + 2u64] == 75u8 && view[ls + 3u64] == 32u8 {
+        return 2u8
+    }
+    0u8
+}
+
+priv fn mpd_send_cmd(fd: std.os.Fd, cmd: str) -> Option<str> needs { std.sys.Net } {
+    let wire = "${cmd}\n"
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent { return .None }
+
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let max_bytes: u64 = 16777216u64
+    let status: u8 = 0u8
+    loop {
+        if buf.len() >= max_bytes { break }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 65536u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        status = mpd_last_line_kind(buf.view_of())
+        if status != 0u8 { break }
+    }
+    if status != 1u8 { return .None }
+    let txt = buf.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move txt)
+}
+
+priv fn mpd_connect() -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    let host_raw = std.sys.Env.var("MPD_HOST") ?? ""
+    let port_raw = std.sys.Env.var("MPD_PORT") ?? ""
+    let port: u16 = 6600u16
+    if !port_raw.trim().is_empty() {
+        let p = std.num.parse_u64(port_raw.trim()) catch {
+            std.Malformed { .. } => 6600u64
+            std.Overflow { .. } => 6600u64
+        }
+        if p > 0u64 && p <= 65535u64 { port = p.to_u16() }
+    }
+
+    let password = ""
+    let host = host_raw.trim().clone()
+    let at = host.find("@") catch { NotFound {} => host.len() }
+    if at < host.len() {
+        password = host[0..at].clone()
+        host = host[(at + 1u64)..host.len()].clone()
+    }
+
+    let fd_opt: Option<std.os.Fd> = if host.starts_with("/") {
+        let u = std.sys.Unix.connect(host) catch { std.sys.IoError { .. } => return .None }
+        .Some(move u)
+    } else if host.is_empty() || host == "localhost" || host == "127.0.0.1" {
+        tcp_connect_local(port, 250u64)
+    } else {
+        .None
+    }
+    let .Some(fd) = fd_opt else { return .None }
+
+    // Read greeting line ("OK MPD x.y.z\n")
+    let greet = std.bytes.Bytes.with_capacity(128u64)
+    let got_line = false
+    for _i in 0..8u64 {
+        let n = std.sys.Net.recv_upto(fd, mut greet, 256u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        if find_bytes_from(greet.view_of(), b"\n", 0u64) is .Some(_) {
+            got_line = true
+            break
+        }
+    }
+    let gstr = greet.to_str() catch { std.Malformed { .. } => "" }
+    if !got_line || !gstr.starts_with("OK MPD") {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    if !password.is_empty() {
+        let pw_cmd = "password \"${mpd_escape(password)}\""
+        if mpd_send_cmd(fd, pw_cmd) is .None {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    .Some(move fd)
+}
+
+priv fn push_mpd_track(
+    mut out: Vec<Entry>,
+    uri: str,
+    title_raw: str,
+    artist_raw: str,
+    album_artist_raw: str,
+    album_raw: str,
+    secs: u64,
+) {
+    if uri.is_empty() { return }
+    let title = if !title_raw.is_empty() {
+        title_raw.clone()
+    } else {
+        let base = basename_of(uri)
+        let st = stem_of(base)
+        if st.is_empty() { base } else { st }
+    }
+    let artist = if !artist_raw.is_empty() {
+        artist_raw.clone()
+    } else if !album_artist_raw.is_empty() {
+        album_artist_raw.clone()
+    } else if !album_raw.is_empty() {
+        album_raw.clone()
+    } else {
+        let par = parent_of(uri)
+        if par == "/" || par.is_empty() { "" } else { basename_of(par) }
+    }
+    let dur = format_duration(secs)
+    let sub = if !artist.is_empty() && !dur.is_empty() {
+        "${artist} · ${dur}"
+    } else if !artist.is_empty() {
+        artist.clone()
+    } else {
+        dur
+    }
+    let hay = "${title} ${artist} ${album_raw} ${uri}"
+    let extra = if !artist_raw.is_empty() { artist_raw.clone() } else { artist.clone() }
+    out.push(make_entry(.Music, move title, move sub, uri.clone(), move extra, hay, false, 0u64, false))
+}
+
+pub fn parse_mpd_listallinfo(raw: str) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.with_capacity(256u64)
+    let cur_file = ""
+    let cur_title = ""
+    let cur_artist = ""
+    let cur_album_artist = ""
+    let cur_album = ""
+    let cur_secs: u64 = 0u64
+
+    for line in raw.lines() {
+        if line.starts_with("file: ") {
+            if !cur_file.is_empty() {
+                push_mpd_track(mut out, cur_file, cur_title, cur_artist, cur_album_artist, cur_album, cur_secs)
+            }
+            cur_file = line[6..line.len()].trim().clone()
+            cur_title = ""
+            cur_artist = ""
+            cur_album_artist = ""
+            cur_album = ""
+            cur_secs = 0u64
+        } else if line.starts_with("directory: ") || line.starts_with("playlist: ") {
+            if !cur_file.is_empty() {
+                push_mpd_track(mut out, cur_file, cur_title, cur_artist, cur_album_artist, cur_album, cur_secs)
+                cur_file = ""
+            }
+        } else if !cur_file.is_empty() {
+            if line.starts_with("Title: ") {
+                if cur_title.is_empty() { cur_title = line[7..line.len()].trim().clone() }
+            } else if line.starts_with("Artist: ") {
+                if cur_artist.is_empty() { cur_artist = line[8..line.len()].trim().clone() }
+            } else if line.starts_with("AlbumArtist: ") {
+                if cur_album_artist.is_empty() { cur_album_artist = line[13..line.len()].trim().clone() }
+            } else if line.starts_with("Album: ") {
+                if cur_album.is_empty() { cur_album = line[7..line.len()].trim().clone() }
+            } else if line.starts_with("Time: ") {
+                let s = std.num.parse_u64(line[6..line.len()].trim()) catch {
+                    std.Malformed { .. } => 0u64
+                    std.Overflow { .. } => 0u64
+                }
+                if s > 0u64 { cur_secs = s }
+            } else if cur_secs == 0u64 && line.starts_with("duration: ") {
+                let dstr = line[10..line.len()].trim()
+                let dot = dstr.find(".") catch { NotFound {} => dstr.len() }
+                let s = std.num.parse_u64(dstr[0..dot].trim()) catch {
+                    std.Malformed { .. } => 0u64
+                    std.Overflow { .. } => 0u64
+                }
+                if s > 0u64 { cur_secs = s }
+            }
+        }
+    }
+    if !cur_file.is_empty() {
+        push_mpd_track(mut out, cur_file, cur_title, cur_artist, cur_album_artist, cur_album, cur_secs)
+    }
+    out
+}
+
+pub fn mpd_list_tracks() -> Vec<Entry> needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    let .Some(fd) = mpd_connect() else { return [] }
+    let res = mpd_send_cmd(fd, "listallinfo")
+    std.sys.Net.close_quiet(move fd)
+    let .Some(raw) = res else { return [] }
+    parse_mpd_listallinfo(raw)
+}
+
+priv fn extract_mpd_field(reply: str, prefix: str) -> Option<str> {
+    for line in reply.lines() {
+        if line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            if !val.is_empty() { return .Some(val.clone()) }
+        }
+    }
+    .None
+}
+
+// Plays `uri` immediately on MPD: jumps to it if already queued, otherwise inserts
+// right after the currently playing song (`addid ... +0`) and plays its exact song ID.
+pub fn mpd_play_track(uri: str) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    if uri.is_empty() { return false }
+    let .Some(fd) = mpd_connect() else { return false }
+    let esc = mpd_escape(uri)
+
+    // 1. If track is already in the active queue, jump straight to its song ID.
+    if mpd_send_cmd(fd, "playlistfind file \"${esc}\"") is .Some(found) {
+        if extract_mpd_field(found, "Id: ") is .Some(sid) {
+            let ok = mpd_send_cmd(fd, "playid ${sid}") is .Some(_)
+            std.sys.Net.close_quiet(move fd)
+            return ok
+        }
+    }
+
+    // 2. Insert right after current track (`+0`), falling back to append when stopped/empty.
+    let add_res = mpd_send_cmd(fd, "addid \"${esc}\" +0")
+    let reply_opt: Option<str> = if add_res is .Some(r) {
+        .Some(move r)
+    } else {
+        mpd_send_cmd(fd, "addid \"${esc}\"")
+    }
+    let ok = if reply_opt is .Some(reply) {
+        if extract_mpd_field(reply, "Id: ") is .Some(sid) {
+            mpd_send_cmd(fd, "playid ${sid}") is .Some(_)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+pub fn mpd_queue_next(uri: str) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    if uri.is_empty() { return false }
+    let .Some(fd) = mpd_connect() else { return false }
+    let esc = mpd_escape(uri)
+    let ok = if mpd_send_cmd(fd, "addid \"${esc}\" +0") is .Some(_) {
+        true
+    } else {
+        mpd_send_cmd(fd, "addid \"${esc}\"") is .Some(_)
+    }
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+pub fn mpd_queue_add(uri: str) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    if uri.is_empty() { return false }
+    let .Some(fd) = mpd_connect() else { return false }
+    let esc = mpd_escape(uri)
+    let ok = mpd_send_cmd(fd, "add \"${esc}\"") is .Some(_)
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+pub fn mpd_control(action: str) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    let .Some(fd) = mpd_connect() else { return false }
+    let ok = match action {
+        "toggle" => {
+            if mpd_send_cmd(fd, "status") is .Some(st) {
+                let state = extract_mpd_field(st, "state: ") ?? ""
+                if state == "stop" {
+                    mpd_send_cmd(fd, "play") is .Some(_)
+                } else {
+                    mpd_send_cmd(fd, "pause") is .Some(_)
+                }
+            } else {
+                false
+            }
+        }
+        "next" => mpd_send_cmd(fd, "next") is .Some(_)
+        "prev" => mpd_send_cmd(fd, "previous") is .Some(_)
+        "random" => {
+            if mpd_send_cmd(fd, "status") is .Some(st) {
+                let cur = extract_mpd_field(st, "random: ") ?? "0"
+                let nxt = if cur == "1" { "0" } else { "1" }
+                mpd_send_cmd(fd, "random ${nxt}") is .Some(_)
+            } else {
+                false
+            }
+        }
+        "repeat" => {
+            if mpd_send_cmd(fd, "status") is .Some(st) {
+                let cur = extract_mpd_field(st, "repeat: ") ?? "0"
+                let nxt = if cur == "1" { "0" } else { "1" }
+                mpd_send_cmd(fd, "repeat ${nxt}") is .Some(_)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+test "cdp_sanitize_url_for_request and parse_http_head handle query strings and headers" {
+    assert cdp_sanitize_url_for_request("https://example.com/a?b=1&c=hello world#top")
+        == "https://example.com/a?b=1&c=hello%20world#top"
+    let h = parse_http_head("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42")
+    assert h.status == 200u16
+    assert h.content_len is .Some(42u64)
+    assert !h.chunked
+}
+
+test "parse_mpd_listallinfo extracts tagged and untagged tracks with formatted duration" {
+    let sample = "directory: youtube\nfile: youtube/11vein/salt.m4a\nArtist: 11vein\nAlbum: Salt\nTitle: Salt Wound\nTime: 239\nfile: raw/untitled_demo.flac\nduration: 65.4\nOK\n"
+    let tracks = parse_mpd_listallinfo(sample)
+    assert tracks.len() == 2u64
+    assert tracks[0].title == "Salt Wound"
+    assert tracks[0].subtitle == "11vein · 3:59"
+    assert tracks[0].value == "youtube/11vein/salt.m4a"
+    assert tracks[1].title == "untitled_demo"
+    assert tracks[1].subtitle == "raw · 1:05"
+    assert mpd_escape("a\"b\\c") == "a\\\"b\\\\c"
+}

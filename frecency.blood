@@ -1,0 +1,177 @@
+namespace hemorrhagic
+
+// Lightweight persistent frecency store (`~/.local/state/hemorrhagic/frecency.json`).
+// Decays smoothly over a 7-day half-life so daily-driven apps, bookmarks, files,
+// music tracks, and shell actions float to the top automatically.
+
+@derive(Copy, Eq)
+pub struct FrecRec {
+    pub count: u64
+    pub last: i64
+}
+
+pub struct Frecency {
+    pub items: Map<str, FrecRec> = Map.new()
+}
+
+pub fn frecency_key(e: Entry) -> str {
+    match e.kind {
+        .App => "app:${e.value}"
+        .Bookmark => "url:${e.value}"
+        .Web => if e.value.starts_with("http://") || e.value.starts_with("https://") { "url:${e.value}" } else { "" }
+        .File => "file:${e.value}"
+        .Dir => "dir:${e.value}"
+        .Music => "mus:${e.value}"
+        .Action => if e.value.starts_with("internal:") { "" } else { "act:${e.title}" }
+        .Tab => if !e.extra.is_empty() { "tab:${e.extra}" } else { "" }
+        .Window => ""
+        .Shell => ""
+        .Ophelia => ""
+        .Calc => ""
+    }
+}
+
+pub fn frecency_bonus_for_key(frec: Frecency, key: str, now_sec: i64) -> i64 {
+    if key.is_empty() { return 0i64 }
+    let rec = frec.items.get(key) catch { NotFound {} => return 0i64 }
+    let age_sec = if now_sec > rec.last { now_sec - rec.last } else { 0i64 }
+    let age_days = age_sec / 86400i64
+    let denom = 1i64 + (age_days / 7i64)
+    let raw = (rec.count.to_i64() * 52i64) / denom
+    let recency = if age_sec < 3600i64 { 60i64 } else if age_sec < 86400i64 { 30i64 } else { 0i64 }
+    let total = raw + recency
+    if total > 380i64 { 380i64 } else { total }
+}
+
+pub fn frecency_bonus(frec: Frecency, e: Entry, now_sec: i64) -> i64 {
+    frecency_bonus_for_key(frec, frecency_key(e), now_sec)
+}
+
+pub fn frecency_record(mut frec: Frecency, e: Entry, now_sec: i64) {
+    let key = frecency_key(e)
+    if key.is_empty() { return }
+    let prev = frec.items.get(key) catch { NotFound {} => FrecRec { count: 0u64, last: 0i64 } }
+    frec.items.insert(key, FrecRec { count: prev.count + 1u64, last: now_sec })
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            continue
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn serialize_frecency(frec: Frecency) -> str {
+    // Keep at most 240 most recently used entries so state file stays compact (<15 KB).
+    let rows: Vec<(str, FrecRec)> = []
+    frec.items.for_each { k, v => rows.push((k.clone(), v)) }
+    rows.sort_by { a, b => b.1.last.cmp(a.1.last) }
+    let cap = if rows.len() > 240u64 { 240u64 } else { rows.len() }
+
+    let out = std.bytes.Bytes.with_capacity(cap * 56u64 + 16u64)
+    out.push_str("[\n")
+    for i in 0..cap {
+        let (k, r) = rows[i]
+        let ek = json_escape(k)
+        out.push_str("  {\"k\": \"${ek}\", \"c\": ${r.count}, \"t\": ${r.last}}")
+        if i + 1u64 < cap {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    out.push_str("]\n")
+    out.to_str() catch { std.Malformed { .. } => "[]\n" }
+}
+
+pub fn parse_frecency_json(json_text: str) -> Frecency {
+    let items: Map<str, FrecRec> = Map.new()
+    if json_text.trim().is_empty() {
+        return Frecency { items }
+    }
+    let bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    try {
+        loop {
+            let .Some(item) = cur.next_elem()? else { break }
+            let k = item.str_or("k", "")?
+            let c = item.u64_or("c", 0u64)?
+            let t = item.i64_or("t", 0i64)?
+            if c > 0u64 && !k.is_empty() {
+                items.insert(move k, FrecRec { count: c, last: t })
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    Frecency { items }
+}
+
+priv fn frecency_dir(home: str) -> str {
+    "${home}/.local/state/hemorrhagic"
+}
+
+priv fn frecency_path(home: str) -> str {
+    "${home}/.local/state/hemorrhagic/frecency.json"
+}
+
+pub fn load_frecency(home: str) -> Frecency needs { std.sys.Fs } {
+    if home.is_empty() { return Frecency {} }
+    let raw = std.sys.Fs.read_text(frecency_path(home)) catch {
+        std.sys.IoError { .. } => return Frecency {}
+        std.Malformed { .. } => return Frecency {}
+    }
+    parse_frecency_json(raw)
+}
+
+pub fn save_frecency(home: str, frec: Frecency) needs { std.sys.Fs } {
+    if home.is_empty() { return }
+    let dir = frecency_dir(home)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return }
+    let txt = serialize_frecency(frec)
+    let dst = frecency_path(home)
+    let tmp = "${dst}.tmp"
+    let wrote = try {
+        std.sys.Fs.write(tmp, std.bytes.of_str(txt))?
+        std.sys.Fs.rename(tmp, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+pub fn clear_frecency(home: str, mut frec: Frecency) needs { std.sys.Fs } {
+    frec.items = Map.new()
+    if !home.is_empty() {
+        let _ = try { std.sys.Fs.remove(frecency_path(home))? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "frecency serializes, parses, and decays scores accurately" {
+    let f = Frecency {}
+    let app = make_entry(.App, "Ghostty", "Terminal", "ghostty", "ghostty.desktop", "Ghostty", false, 0u64, false)
+    frecency_record(mut f, app, 1700000000i64)
+    frecency_record(mut f, app, 1700000100i64)
+    let raw = serialize_frecency(f)
+    let loaded = parse_frecency_json(raw)
+    let b_fresh = frecency_bonus(loaded, app, 1700000200i64)
+    let b_old = frecency_bonus(loaded, app, 1700000200i64 + 86400i64 * 21i64)
+    assert b_fresh > b_old && b_old > 0i64
+}

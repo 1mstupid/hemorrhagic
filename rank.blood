@@ -1,0 +1,589 @@
+namespace hemorrhagic
+
+// Zero-alloc-per-candidate Smith-Waterman fuzzy ranker powered by Blood's `pkg/fuzzy`.
+// Supports both explicit Ctrl-chord modal scopes (Ctrl+W/T/F/B/D/M/;/S/G) and inline prefixes (`@`, `t `, `f `, `~/`, `#`, `!`, `>`).
+
+@derive(Copy, Eq, Show)
+pub enum QueryMode {
+    Unified
+    Windows
+    Tabs
+    Files
+    Bookmarks
+    Apps
+    Music
+    Actions
+    Ophelia
+    Calc
+    PathBrowse
+    Shell
+}
+
+@derive(Copy, Eq)
+pub struct ScoreRef {
+    pub bucket: u8
+    pub idx: u64
+    pub score: i64
+    pub title_len: u64
+}
+
+pub struct PathSplit {
+    pub dir: str
+    pub filter: str
+}
+
+pub fn split_path_query(raw: str, home: str) -> PathSplit {
+    let exp = expand_home(raw, home)
+    if exp.is_empty() || exp == "/" {
+        return PathSplit { dir: "/", filter: "" }
+    }
+    if raw.trim() == "~" {
+        return PathSplit { dir: exp, filter: "" }
+    }
+    if exp.ends_with("/") {
+        let end = exp.len()
+        while end > 1u64 && exp.byte(end - 1u64) == 47u8 { end -= 1u64 }
+        return PathSplit { dir: exp[0..end].clone(), filter: "" }
+    }
+    let dir = parent_of(exp)
+    let filter = basename_of(exp)
+    PathSplit { dir, filter }
+}
+
+pub fn detect_mode(raw: str) -> (QueryMode, str) {
+    let trimmed = raw.trim()
+    if trimmed.starts_with(">") {
+        return (.Shell, trimmed[1..trimmed.len()].trim().clone())
+    }
+    if trimmed.starts_with("@") {
+        return (.Windows, trimmed[1..trimmed.len()].trim().clone())
+    }
+    if trimmed.starts_with("#") {
+        return (.Music, trimmed[1..trimmed.len()].trim().clone())
+    }
+    if trimmed.starts_with("!") {
+        return (.Actions, trimmed[1..trimmed.len()].trim().clone())
+    }
+    if trimmed.starts_with("?") {
+        return (.Ophelia, trimmed[1..trimmed.len()].trim().clone())
+    }
+    if trimmed.starts_with("=") {
+        return (.Calc, trimmed[1..trimmed.len()].trim().clone())
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("/") {
+        return (.PathBrowse, trimmed.clone())
+    }
+    let low = std.text.ascii_lower_str(raw)
+    let stripped = low.trim_start()
+    if stripped.starts_with("t ") {
+        let idx = raw.find(" ") catch { NotFound {} => return (.Tabs, "") }
+        return (.Tabs, raw[(idx + 1u64)..raw.len()].trim().clone())
+    }
+    if stripped.starts_with("f ") {
+        let idx = raw.find(" ") catch { NotFound {} => return (.Files, "") }
+        return (.Files, raw[(idx + 1u64)..raw.len()].trim().clone())
+    }
+    (.Unified, trimmed.clone())
+}
+
+// Resolves the effective `(QueryMode, term)` combining an explicit Ctrl-chord scope lock
+// with optional inline query prefixes when in Unified (or PathBrowse inside Files).
+pub fn resolve_mode(scope: QueryMode, raw: str) -> (QueryMode, str) {
+    if scope is .Unified {
+        return detect_mode(raw)
+    }
+    let trimmed = raw.trim()
+    if scope is .Files && (trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("/")) {
+        return (.PathBrowse, trimmed.clone())
+    }
+    (scope, trimmed.clone())
+}
+
+// Tab / Shift+Tab scope rotation across primary launcher modes.
+pub fn cycle_scope(cur: QueryMode, reverse: bool) -> QueryMode {
+    if !reverse {
+        match cur {
+            .Unified => .Windows
+            .Windows => .Tabs
+            .Tabs => .Files
+            .Files => .Bookmarks
+            .Bookmarks => .Apps
+            .Apps => .Music
+            .Music => .Actions
+            .Actions => .Shell
+            .Shell => .Unified
+            .Ophelia => .Unified
+            .Calc => .Unified
+            .PathBrowse => .Unified
+        }
+    } else {
+        match cur {
+            .Unified => .Shell
+            .Shell => .Actions
+            .Actions => .Music
+            .Music => .Apps
+            .Apps => .Bookmarks
+            .Bookmarks => .Files
+            .Files => .Tabs
+            .Tabs => .Windows
+            .Windows => .Unified
+            .Ophelia => .Unified
+            .Calc => .Unified
+            .PathBrowse => .Files
+        }
+    }
+}
+
+pub fn scope_label(mode: QueryMode, browsing: bool) -> str {
+    if browsing { return "dir" }
+    match mode {
+        .Unified => ""
+        .Windows => "win"
+        .Tabs => "tab"
+        .Files => "fil"
+        .Bookmarks => "bmk"
+        .Apps => "app"
+        .Music => "mus"
+        .Actions => "act"
+        .Ophelia => "ask"
+        .Calc => "clc"
+        .PathBrowse => "dir"
+        .Shell => "cmd"
+    }
+}
+
+pub fn kind_badge(kind: EntryKind) -> str {
+    match kind {
+        .App => "app"
+        .Window => "win"
+        .Tab => "tab"
+        .Bookmark => "bmk"
+        .File => "fil"
+        .Dir => "dir"
+        .Web => "web"
+        .Music => "mus"
+        .Action => "act"
+        .Ophelia => "ask"
+        .Calc => "clc"
+        .Shell => "cmd"
+    }
+}
+
+// UTF-8 safe single-line truncation with `…` so long paths/URLs never wrap or clip awkwardly.
+pub fn truncate_text(s: str, max_chars: u64) -> str {
+    if max_chars < 2u64 || s.len() <= max_chars {
+        return s.clone()
+    }
+    let count: u64 = 0u64
+    let cut_byte: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        if count + 1u64 >= max_chars {
+            return "${s[0..cut_byte]}…"
+        }
+        i += dec.len
+        cut_byte = i
+        count += 1u64
+    }
+    s.clone()
+}
+
+pub fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+pub fn pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+pub fn places_home(home: str) -> Vec<Entry> {
+    if home.is_empty() { return [] }
+    let names: [str; 7] = ["Downloads", "Documents", "Projects", "Pictures", "Videos", ".config", "~"]
+    let out: Vec<Entry> = []
+    for nm in names {
+        let full = if nm == "~" { home.clone() } else { "${home}/${nm}" }
+        let label = if nm == "~" { "Home" } else { nm.clone() }
+        let sub = tilde_path(full, home)
+        out.push(make_entry(.Dir, move label, move sub, move full, home.clone(), nm, true, 1u64, nm == ".config"))
+    }
+    out
+}
+
+priv fn score_entry(mut m: fuzzy.Matcher, needle_bytes: [u8], needle_low: str, e: Entry, kind_bonus: i64, frec_bonus: i64) -> Option<i64> {
+    let title_score = m.score_only(needle_bytes, e.title_bytes.view_of())
+    let hay_score = if title_score is .Some(_) {
+        title_score
+    } else {
+        m.score_only(needle_bytes, e.hay_bytes.view_of())
+    }
+    let .Some(base) = hay_score else { return .None }
+
+    let bonus = kind_bonus + frec_bonus
+    if e.title_low == needle_low {
+        bonus += 1200i64
+    } else if (e.kind is .File || e.kind is .Dir) && e.stem_low == needle_low {
+        bonus += 950i64
+    } else if e.title_low.starts_with(needle_low) {
+        bonus += 420i64
+    }
+
+    if title_score is .None {
+        bonus -= 180i64
+    }
+    if e.hidden_path {
+        bonus -= 160i64
+    }
+    if e.depth > 2u64 {
+        let pen = ((e.depth - 2u64) * 14u64).to_i64()
+        bonus -= if pen > 100i64 { 100i64 } else { pen }
+    }
+    .Some(base + bonus)
+}
+
+// Inserts `(bucket, idx, score)` into a tiny bounded top-K array with zero Entry cloning.
+priv fn topk_push(mut top: Vec<ScoreRef>, cap: u64, cand: ScoreRef) {
+    if cap == 0u64 { return }
+    let n = top.len()
+    if n == cap {
+        let last = top[n - 1u64]
+        if cand.score < last.score || (cand.score == last.score && cand.title_len >= last.title_len) {
+            return
+        }
+        top[n - 1u64] = cand
+    } else {
+        top.push(cand)
+    }
+    let i = top.len() - 1u64
+    while i > 0u64 {
+        let prev = top[i - 1u64]
+        let cur = top[i]
+        let better = cur.score > prev.score || (cur.score == prev.score && cur.title_len < prev.title_len)
+        if !better { break }
+        top[i - 1u64] = cur
+        top[i] = prev
+        i -= 1u64
+    }
+}
+
+priv fn collect_topk(
+    mut m: fuzzy.Matcher,
+    bucket: u8,
+    entries: [Entry],
+    frec: Frecency,
+    now_sec: i64,
+    needle_bytes: [u8],
+    needle_low: str,
+    kind_bonus: i64,
+    min_score: i64,
+    cap: u64,
+    mut top: Vec<ScoreRef>,
+) {
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let fb = frecency_bonus(frec, e, now_sec)
+        if score_entry(mut m, needle_bytes, needle_low, e, kind_bonus, fb) is .Some(sc) {
+            if sc >= min_score {
+                topk_push(mut top, cap, ScoreRef { bucket, idx: i, score: sc, title_len: e.title.len() })
+            }
+        }
+    }
+}
+
+priv fn top_by_frecency(entries: [Entry], frec: Frecency, now_sec: i64, limit: u64) -> Vec<Entry> {
+    if entries.len() == 0u64 || limit == 0u64 { return [] }
+    let scored: Vec<(u64, i64)> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        scored.push((i, frecency_bonus(frec, entries[i], now_sec)))
+    }
+    scored.sort_by { a, b =>
+        let c = b.1.cmp(a.1)
+        if c is .Equal { a.0.cmp(b.0) } else { c }
+    }
+    let cap = if scored.len() > limit { limit } else { scored.len() }
+    let out: Vec<Entry> = Vec.with_capacity(cap)
+    for i in 0..cap {
+        out.push(entries[scored[i].0].clone())
+    }
+    out
+}
+
+priv fn materialize_refs(refs: [ScoreRef], idx: Index, path_entries: [Entry]) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.with_capacity(refs.len())
+    for r in refs {
+        match r.bucket {
+            0u8 => out.push(idx.windows[r.idx].clone())
+            1u8 => out.push(idx.apps[r.idx].clone())
+            2u8 => out.push(idx.tabs[r.idx].clone())
+            3u8 => out.push(idx.bookmarks[r.idx].clone())
+            4u8 => out.push(idx.files[r.idx].clone())
+            5u8 => out.push(idx.music[r.idx].clone())
+            6u8 => out.push(idx.actions[r.idx].clone())
+            _ => out.push(path_entries[r.idx].clone())
+        }
+    }
+    out
+}
+
+pub fn rank_all(
+    mut m: fuzzy.Matcher,
+    idx: Index,
+    raw_query: str,
+    path_entries: [Entry],
+    limit: u64,
+) -> Vec<Entry> {
+    rank_scoped(mut m, idx, .Unified, raw_query, path_entries, "", 0i64, limit)
+}
+
+// Pure in-memory scoped ranking entry point (used by both live UI and `--bench`).
+pub fn rank_scoped(
+    mut m: fuzzy.Matcher,
+    idx: Index,
+    scope: QueryMode,
+    raw_query: str,
+    path_entries: [Entry],
+    calc_answer: str,
+    now_sec: i64,
+    limit: u64,
+) -> Vec<Entry> {
+    let (mode, term) = resolve_mode(scope, raw_query)
+
+    match mode {
+        .Shell => {
+            if term.is_empty() { return [] }
+            let e = make_entry(.Shell, term.clone(), "sh -c", term.clone(), "", term, false, 0u64, false)
+            return [move e]
+        }
+        .Ophelia => {
+            if term.is_empty() {
+                let e = make_entry(.Ophelia, "Open Ophelia panel", "toggle", "", "", "ophelia", false, 0u64, false)
+                return [move e]
+            }
+            let e = make_entry(.Ophelia, term.clone(), "ask ophelia", term.clone(), "", term, false, 0u64, false)
+            return [move e]
+        }
+        .Calc => {
+            if term.is_empty() || calc_answer.is_empty() { return [] }
+            let e = make_entry(.Calc, calc_answer.clone(), term.clone(), calc_answer.clone(), "", calc_answer, false, 0u64, false)
+            return [move e]
+        }
+        .PathBrowse => {
+            let split = split_path_query(term, idx.home)
+            if split.filter.is_empty() {
+                let cap = if path_entries.len() > limit { limit } else { path_entries.len() }
+                let out: Vec<Entry> = Vec.with_capacity(cap)
+                for i in 0..cap { out.push(path_entries[i].clone()) }
+                return out
+            }
+            let nb = std.bytes.of_str(split.filter)
+            let nl = std.text.ascii_lower_str(split.filter)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 7u8, path_entries, idx.frecency, now_sec, nb.view_of(), nl, 0i64, -100000i64, limit, mut top)
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
+        .Tabs => {
+            if term.is_empty() {
+                let cap = if idx.tabs.len() > limit { limit } else { idx.tabs.len() }
+                let out: Vec<Entry> = Vec.with_capacity(cap)
+                for i in 0..cap { out.push(idx.tabs[i].clone()) }
+                return out
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 100i64, -100000i64, limit, mut top)
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
+        .Windows => {
+            let explicit_win = scope is .Windows
+            if term.is_empty() {
+                let out: Vec<Entry> = []
+                for w in idx.windows {
+                    if out.len() >= limit { break }
+                    out.push(w.clone())
+                }
+                // Explicit Ctrl+W is strictly windows; inline `@` includes tabs right underneath.
+                if !explicit_win {
+                    for t in idx.tabs {
+                        if out.len() >= limit { break }
+                        out.push(t.clone())
+                    }
+                }
+                return out
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 0u8, idx.windows.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 240i64, -100000i64, limit, mut top)
+            if !explicit_win {
+                collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 180i64, -100000i64, limit, mut top)
+            }
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
+        .Files => {
+            if term.is_empty() {
+                return places_home(idx.home)
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 4u8, idx.files.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 0i64, -100000i64, limit, mut top)
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
+        .Bookmarks => {
+            if term.is_empty() {
+                return top_by_frecency(idx.bookmarks.view_of(), idx.frecency, now_sec, limit)
+            }
+            let out: Vec<Entry> = []
+            if match_web_direct_with(term, idx.user_bangs.view_of()) is .Some(wm) {
+                let extra = if wm.is_direct_url { term.clone() } else { "" }
+                out.push(make_entry(.Web, wm.title, wm.subtitle, wm.url, extra, term, false, 0u64, false))
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
+            let top: Vec<ScoreRef> = Vec.with_capacity(rem)
+            collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 120i64, -100000i64, rem, mut top)
+            let ranked = materialize_refs(top.view_of(), idx, path_entries)
+            for r in ranked { out.push(r.clone()) }
+            return out
+        }
+        .Apps => {
+            if term.is_empty() {
+                return top_by_frecency(idx.apps.view_of(), idx.frecency, now_sec, limit)
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 1u8, idx.apps.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 200i64, -100000i64, limit, mut top)
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
+        .Music => {
+            if term.is_empty() {
+                return top_by_frecency(idx.music.view_of(), idx.frecency, now_sec, limit)
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
+        .Actions => {
+            if term.is_empty() {
+                return top_by_frecency(idx.actions.view_of(), idx.frecency, now_sec, limit)
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 160i64, -100000i64, limit, mut top)
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
+        .Unified => ()
+    }
+
+    if term.is_empty() {
+        let out: Vec<Entry> = []
+        for w in idx.windows {
+            if out.len() >= 4u64 { break }
+            out.push(w.clone())
+        }
+        let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
+        for a in top_by_frecency(idx.apps.view_of(), idx.frecency, now_sec, rem) {
+            out.push(a.clone())
+        }
+        return out
+    }
+
+    let out: Vec<Entry> = []
+    let has_direct_web = false
+    if match_web_direct_with(raw_query, idx.user_bangs.view_of()) is .Some(wm) {
+        has_direct_web = true
+        let extra = if wm.is_direct_url { term.clone() } else { "" }
+        out.push(make_entry(.Web, wm.title, wm.subtitle, wm.url, extra, term, false, 0u64, false))
+    }
+
+    let nb = std.bytes.of_str(term)
+    let nl = std.text.ascii_lower_str(term)
+    let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
+    let top: Vec<ScoreRef> = Vec.with_capacity(rem)
+
+    collect_topk(mut m, 0u8, idx.windows.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 320i64, 10i64, rem, mut top)
+    collect_topk(mut m, 1u8, idx.apps.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 280i64, 10i64, rem, mut top)
+    if term.len() >= 2u64 {
+        collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 220i64, 20i64, rem, mut top)
+        collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 180i64, 20i64, rem, mut top)
+        collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 160i64, 240i64, rem, mut top)
+        collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 80i64, 140i64, rem, mut top)
+        collect_topk(mut m, 4u8, idx.files.view_of(), idx.frecency, now_sec, nb.view_of(), nl, 40i64, 20i64, rem, mut top)
+    }
+
+    let ranked = materialize_refs(top.view_of(), idx, path_entries)
+    for r in ranked {
+        out.push(r.clone())
+    }
+
+    if !has_direct_web && term.len() >= 2u64 && out.len() < limit {
+        let fb = fallback_search(term)
+        out.push(make_entry(.Web, fb.title, fb.subtitle, fb.url, "", term, false, 0u64, false))
+    }
+    out
+}
+
+test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
+    let idx = Index {
+        home: "/home/waltz"
+        apps: [
+            make_entry(.App, "Helium", "Web Browser", "helium", "helium.desktop", "Helium Web Browser", false, 0u64, false),
+            make_entry(.App, "Ghostty", "Terminal", "ghostty", "ghostty.desktop", "Ghostty Terminal", false, 0u64, false),
+        ]
+        windows: [
+            make_entry(.Window, "Herdr", "herdr-app // WS:01", "0xabc", "herdr-app", "Herdr herdr-app", false, 0u64, false),
+        ]
+        files: [
+            make_entry(.File, "config.toml", "~/.config/lumin", "/home/waltz/.config/lumin/config.toml", "~/.config/lumin", "config.toml ~/.config/lumin", false, 3u64, true),
+            make_entry(.File, "notes.pdf", "~/Documents", "/home/waltz/Documents/notes.pdf", "~/Documents", "notes.pdf ~/Documents", false, 2u64, false),
+        ]
+        music: [
+            make_entry(.Music, "salt-wound routine", "11vein · 3:59", "youtube/11vein/salt-wound routine.m4a", "11vein", "salt-wound routine 11vein", false, 0u64, false),
+        ]
+        actions: [
+            make_entry(.Action, "Wallpaper Picker", "wallpapers", "quickshell -p '/home/waltz/Projects/quickshell' ipc call wallpapers toggle", "background image", "Wallpaper Picker wallpapers background image", false, 0u64, false),
+        ]
+        user_bangs: [
+            Bang { key: "ytm", name: "YouTube Music", url: "https://music.youtube.com/search?q=%s" },
+        ]
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let r1 = rank_all(mut m, idx, "ghost", [], 10u64)
+    assert r1.len() >= 1u64 && r1[0].title == "Ghostty"
+
+    let r2 = rank_scoped(mut m, idx, .Windows, "", [], "", 0i64, 10u64)
+    assert r2.len() == 1u64 && r2[0].title == "Herdr"
+
+    let r3 = rank_scoped(mut m, idx, .Files, "notes", [], "", 0i64, 10u64)
+    assert r3.len() == 1u64 && r3[0].title == "notes.pdf"
+
+    let r4 = rank_all(mut m, idx, "github.com", [], 10u64)
+    assert r4.len() >= 1u64 && r4[0].kind is .Web && r4[0].value == "https://github.com"
+
+    let r5 = rank_all(mut m, idx, "#salt", [], 10u64)
+    assert r5.len() == 1u64 && r5[0].kind is .Music && r5[0].title == "salt-wound routine"
+
+    let r6 = rank_all(mut m, idx, "!wall", [], 10u64)
+    assert r6.len() == 1u64 && r6[0].kind is .Action && r6[0].title == "Wallpaper Picker"
+
+    let r7 = rank_all(mut m, idx, "ytm breakcore", [], 10u64)
+    assert r7.len() >= 1u64 && r7[0].kind is .Web && r7[0].value == "https://music.youtube.com/search?q=breakcore"
+
+    let r8 = rank_all(mut m, idx, "?explain nix flakes", [], 10u64)
+    assert r8.len() == 1u64 && r8[0].kind is .Ophelia && r8[0].value == "explain nix flakes"
+
+    let r9 = rank_scoped(mut m, idx, .Unified, "= 12*7", [], "84", 0i64, 10u64)
+    assert r9.len() == 1u64 && r9[0].kind is .Calc && r9[0].title == "84"
+
+    assert cycle_scope(.Unified, false) is .Windows
+    assert cycle_scope(.Apps, false) is .Music
+    assert cycle_scope(.Music, false) is .Actions
+    assert cycle_scope(.Windows, true) is .Unified
+}

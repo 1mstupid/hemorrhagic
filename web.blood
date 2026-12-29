@@ -1,0 +1,339 @@
+namespace hemorrhagic
+
+// Direct URL detection, shorthand links (`r/sub`, `gh/owner/repo`), web bangs,
+// and Chromium/Helium Bookmarks JSON parsing.
+
+pub struct Bang {
+    pub key: str
+    pub name: str
+    pub url: str
+}
+
+pub struct WebMatch {
+    pub title: str
+    pub subtitle: str
+    pub url: str
+    pub is_direct_url: bool
+    pub bang_name: str
+}
+
+pub struct Bookmark {
+    pub title: str
+    pub url: str
+    pub domain: str
+    pub folder: str
+}
+
+priv const KNOWN_TLDS: [str; 58] = [
+    "com", "org", "net", "io", "dev", "app", "ai", "gg", "co", "edu", "gov",
+    "rs", "sh", "tv", "me", "xyz", "cc", "to", "moe", "so", "fm", "is", "it",
+    "es", "pt", "pl", "uk", "de", "fr", "jp", "br", "ca", "au", "nl", "se",
+    "ch", "eu", "in", "kr", "cn", "nz", "be", "at", "dk", "no", "fi", "cz",
+    "info", "wiki", "cloud", "site", "page", "pro", "tech", "live", "news",
+    "local", "lan",
+]
+
+pub fn default_bangs() -> Vec<Bang> {
+    [
+        Bang { key: "g",    name: "Google",         url: "https://www.google.com/search?q=%s" },
+        Bang { key: "ddg",  name: "DuckDuckGo",     url: "https://duckduckgo.com/?q=%s" },
+        Bang { key: "k",    name: "Kagi",           url: "https://kagi.com/search?q=%s" },
+        Bang { key: "br",   name: "Brave Search",   url: "https://search.brave.com/search?q=%s" },
+        Bang { key: "yt",   name: "YouTube",        url: "https://www.youtube.com/results?search_query=%s" },
+        Bang { key: "gh",   name: "GitHub",         url: "https://github.com/search?q=%s" },
+        Bang { key: "nix",  name: "NixOS Packages", url: "https://search.nixos.org/packages?query=%s" },
+        Bang { key: "no",   name: "NixOS Options",  url: "https://search.nixos.org/options?query=%s" },
+        Bang { key: "hm",   name: "Home Manager",   url: "https://home-manager-options.extranix.com/?query=%s" },
+        Bang { key: "aw",   name: "Arch Wiki",      url: "https://wiki.archlinux.org/index.php?search=%s" },
+        Bang { key: "w",    name: "Wikipedia",      url: "https://en.wikipedia.org/w/index.php?search=%s" },
+        Bang { key: "r",    name: "Reddit",         url: "https://www.reddit.com/search/?q=%s" },
+        Bang { key: "mdn",  name: "MDN Docs",       url: "https://developer.mozilla.org/en-US/search?q=%s" },
+        Bang { key: "cr",   name: "Crates.io",      url: "https://crates.io/search?q=%s" },
+        Bang { key: "npm",  name: "npm",            url: "https://www.npmjs.com/search?q=%s" },
+        Bang { key: "maps", name: "Google Maps",    url: "https://www.google.com/maps/search/%s" },
+        Bang { key: "tr",   name: "Translate",      url: "https://translate.google.com/?text=%s" },
+    ]
+}
+
+pub fn url_encode(raw: str) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else if b == 32u8 {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+pub fn format_bang_url(template: str, term: str) -> str {
+    let enc = url_encode(term)
+    if template.contains("%s") {
+        template.replace("%s", enc)
+    } else {
+        let out = template.clone()
+        out.push(enc)
+        out
+    }
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn strip_port(hostport: str) -> str {
+    let colon = hostport.find(":") catch { NotFound {} => return hostport.clone() }
+    hostport[0..colon].clone()
+}
+
+priv fn host_of_bare(s: str) -> str {
+    let slash = s.find("/") catch { NotFound {} => return strip_port(s) }
+    strip_port(s[0..slash].clone())
+}
+
+priv fn is_ipv4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 { return false }
+        let v = std.num.parse_u64(p) catch {
+            std.Malformed { .. } => return false
+            std.Overflow { .. } => return false
+        }
+        if v > 255u64 { return false }
+    }
+    true
+}
+
+priv fn is_valid_host_label(lbl: str) -> bool {
+    if lbl.is_empty() || lbl.len() > 63u64 { return false }
+    let first = lbl.byte(0u64)
+    let last = lbl.byte(lbl.len() - 1u64)
+    if first == 45u8 || last == 45u8 { return false }
+    for i in 0..lbl.len() {
+        let b = lbl.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_known_tld(tld: str) -> bool {
+    let low = std.text.ascii_lower_str(tld)
+    for k in KNOWN_TLDS {
+        if low == k { return true }
+    }
+    false
+}
+
+pub fn looks_like_url(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || has_whitespace(t) { return false }
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("http://") || low.starts_with("https://")
+        || low.starts_with("file://") || low.starts_with("magnet:?")
+        || (low.starts_with("mailto:") && low.contains("@")) {
+        return true
+    }
+    if (low.starts_with("r/") && t.len() >= 4u64)
+        || (low.starts_with("gh/") && t.len() >= 5u64 && t[3..t.len()].contains("/")) {
+        return true
+    }
+    let host = host_of_bare(low)
+    if host == "localhost" || is_ipv4(host) { return true }
+    if host.ends_with(".ts.net") && host.len() > 7u64 { return true }
+    let labels = host.split(".")
+    if labels.len() < 2u64 { return false }
+    for l in labels {
+        if !is_valid_host_label(l) { return false }
+    }
+    is_known_tld(labels[labels.len() - 1u64])
+}
+
+pub fn normalize_url(raw: str) -> str {
+    let t = raw.trim()
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("http://") || low.starts_with("https://")
+        || low.starts_with("file://") || low.starts_with("magnet:") || low.starts_with("mailto:") {
+        return t.clone()
+    }
+    if low.starts_with("r/") {
+        return "https://www.reddit.com/r/${t[2..t.len()]}"
+    }
+    if low.starts_with("gh/") {
+        return "https://github.com/${t[3..t.len()]}"
+    }
+    let host = host_of_bare(low)
+    if host == "localhost" || is_ipv4(host) {
+        return "http://${t}"
+    }
+    "https://${t}"
+}
+
+pub fn domain_of(url: str) -> str {
+    let low = std.text.ascii_lower_str(url)
+    if low.starts_with("magnet:") { return "Magnet Link" }
+    if low.starts_with("mailto:") { return url[7..url.len()].clone() }
+    let after = if strip_scheme(url) is .Some(rest) { rest } else { url.clone() }
+    let slash = after.find("/") catch { NotFound {} => return after }
+    after[0..slash].clone()
+}
+
+priv fn strip_scheme(url: str) -> Option<str> {
+    let idx = url.find("://") catch { NotFound {} => return .None }
+    .Some(url[(idx + 3u64)..url.len()].clone())
+}
+
+// Parses optional user-defined bangs from `~/.local/xdg/config/launcher-bangs.json`.
+pub fn parse_user_bangs_json(json_text: str) -> Vec<Bang> {
+    if json_text.trim().is_empty() { return [] }
+    let bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<Bang> = []
+    try {
+        if cur.opt_field("bangs")? is .Some(arr) {
+            let acur = arr
+            loop {
+                let .Some(item) = acur.next_elem()? else { break }
+                let key = std.text.ascii_lower_str(item.str_or("key", "")?.trim())
+                let url = item.str_or("url", "")?.trim().clone()
+                if key.is_empty() || url.is_empty() { continue }
+                let name = item.str_or("name", key)?.trim().clone()
+                out.push(Bang { key, name, url })
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    out
+}
+
+priv fn build_bang_match(b: Bang, rest: str) -> WebMatch {
+    if !rest.is_empty() {
+        let url = format_bang_url(b.url, rest)
+        WebMatch {
+            title: rest.clone()
+            subtitle: "Search ${b.name}"
+            url
+            is_direct_url: false
+            bang_name: b.name.clone()
+        }
+    } else {
+        let origin = origin_of(b.url)
+        WebMatch {
+            title: b.name.clone()
+            subtitle: "Type query, or Enter for ${domain_of(origin)}"
+            url: origin
+            is_direct_url: false
+            bang_name: b.name.clone()
+        }
+    }
+}
+
+// Resolves direct URLs, shorthands, and `<bang> <query>` prefixes (checking user bangs first).
+pub fn match_web_direct_with(raw: str, extra_bangs: [Bang]) -> Option<WebMatch> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+
+    if looks_like_url(t) {
+        let url = normalize_url(t)
+        let low = std.text.ascii_lower_str(t)
+        let title = if low.starts_with("r/") {
+            t.clone()
+        } else if low.starts_with("gh/") {
+            t[3..t.len()].clone()
+        } else {
+            domain_of(url)
+        }
+        return .Some(WebMatch {
+            title
+            subtitle: url.clone()
+            url
+            is_direct_url: true
+            bang_name: "Open URL"
+        })
+    }
+
+    let sp = raw.find(" ") catch { NotFound {} => return .None }
+    if sp == 0u64 { return .None }
+    let prefix = std.text.ascii_lower_str(raw[0..sp].trim())
+    let rest = raw[(sp + 1u64)..raw.len()].trim()
+    for ub in extra_bangs {
+        if ub.key == prefix {
+            return .Some(build_bang_match(ub, rest))
+        }
+    }
+    for b in default_bangs() {
+        if b.key == prefix {
+            return .Some(build_bang_match(b, rest))
+        }
+    }
+    .None
+}
+
+pub fn match_web_direct(raw: str) -> Option<WebMatch> {
+    match_web_direct_with(raw, [])
+}
+
+priv fn origin_of(url: str) -> str {
+    let idx = url.find("://") catch { NotFound {} => return url.clone() }
+    let rest_start = idx + 3u64
+    let slash = url.find_from("/", rest_start) catch { NotFound {} => return url.clone() }
+    url[0..slash].clone()
+}
+
+pub fn fallback_search(query: str) -> WebMatch {
+    let url = format_bang_url("https://duckduckgo.com/?q=%s", query)
+    WebMatch {
+        title: query.clone()
+        subtitle: "Search DuckDuckGo"
+        url
+        is_direct_url: false
+        bang_name: "DuckDuckGo"
+    }
+}
+
+pub fn decode_html_entities(s: str) -> str {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+test "web URL detection handles 1-dot domains, IPv4:port, Tailscale, and shorthands" {
+    assert looks_like_url("github.com")
+    assert looks_like_url("reddit.com")
+    assert looks_like_url("100.117.26.7:8085")
+    assert looks_like_url("localhost:8085/unread")
+    assert looks_like_url("box.tail123.ts.net:3000")
+    assert looks_like_url("r/nixos")
+    assert looks_like_url("gh/anomalyco/blood")
+    assert !looks_like_url("notes.txt")
+    assert !looks_like_url("shell.qml")
+    assert !looks_like_url("firefox")
+    assert normalize_url("github.com") == "https://github.com"
+    assert normalize_url("100.117.26.7:8085") == "http://100.117.26.7:8085"
+    assert normalize_url("r/nixos") == "https://www.reddit.com/r/nixos"
+    assert normalize_url("gh/anomalyco/blood") == "https://github.com/anomalyco/blood"
+    assert match_web_direct("yt rust") is .Some(m) && m.bang_name == "YouTube"
+}
