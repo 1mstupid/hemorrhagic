@@ -5,15 +5,15 @@ namespace hemorrhagic
 @derive(Copy)
 pub struct Palette {
     pub light: bool = false
-    pub bg: ui.Color = ui.Color.srgb(17u8, 17u8, 19u8, 1.0)
-    pub bar_bg: ui.Color = ui.Color.srgb(20u8, 20u8, 22u8, 1.0)
-    pub surface: ui.Color = ui.Color.srgb(29u8, 29u8, 32u8, 1.0)
-    pub row_sel: ui.Color = ui.Color.srgb(38u8, 34u8, 26u8, 1.0)
-    pub fg: ui.Color = ui.Color.srgb(235u8, 219u8, 178u8, 1.0)
-    pub muted: ui.Color = ui.Color.srgb(146u8, 138u8, 126u8, 1.0)
-    pub faint: ui.Color = ui.Color.srgb(96u8, 91u8, 84u8, 1.0)
-    pub border: ui.Color = ui.Color.srgb(44u8, 43u8, 45u8, 1.0)
-    pub border_hi: ui.Color = ui.Color.srgb(66u8, 63u8, 60u8, 1.0)
+    pub bg: ui.Color = ui.Color.srgb(20u8, 20u8, 22u8, 1.0)
+    pub bar_bg: ui.Color = ui.Color.srgb(28u8, 28u8, 31u8, 1.0)
+    pub surface: ui.Color = ui.Color.srgb(30u8, 30u8, 33u8, 1.0)
+    pub row_sel: ui.Color = ui.Color.srgb(40u8, 40u8, 44u8, 1.0)
+    pub fg: ui.Color = ui.Color.srgb(235u8, 232u8, 224u8, 1.0)
+    pub muted: ui.Color = ui.Color.srgb(142u8, 140u8, 136u8, 1.0)
+    pub faint: ui.Color = ui.Color.srgb(94u8, 92u8, 90u8, 1.0)
+    pub border: ui.Color = ui.Color.srgb(40u8, 40u8, 44u8, 1.0)
+    pub border_hi: ui.Color = ui.Color.srgb(52u8, 52u8, 56u8, 1.0)
     pub accent: ui.Color = ui.Color.srgb(250u8, 189u8, 47u8, 1.0)
     pub secondary: ui.Color = ui.Color.srgb(142u8, 192u8, 124u8, 1.0)
     pub warm: ui.Color = ui.Color.srgb(250u8, 131u8, 49u8, 1.0)
@@ -115,25 +115,29 @@ pub fn parse_colors_ini(ini: str, mode_hint: str) -> Palette {
 
     let seed = if bg_file is .Some(b) { b } else { altbg }
     let base_bg = if light {
-        mix_rgb(Rgb { r: 244u8, g: 242u8, b: 236u8 }, seed, 0.16)
+        mix_rgb(Rgb { r: 247u8, g: 246u8, b: 243u8 }, seed, 0.12)
     } else {
-        mix_rgb(Rgb { r: 14u8, g: 14u8, b: 16u8 }, seed, 0.18)
+        mix_rgb(Rgb { r: 18u8, g: 18u8, b: 20u8 }, seed, 0.12)
     }
     let bar_bg = if light {
-        mix_rgb(Rgb { r: 250u8, g: 249u8, b: 245u8 }, base_bg, 0.25)
+        mix_rgb(Rgb { r: 253u8, g: 252u8, b: 250u8 }, base_bg, 0.35)
     } else {
-        mix_rgb(base_bg, fg, 0.025)
+        mix_rgb(base_bg, fg, 0.042)
     }
     let surface = if light {
-        mix_rgb(base_bg, fg, 0.06)
+        mix_rgb(base_bg, fg, 0.045)
     } else {
-        mix_rgb(base_bg, fg, 0.065)
+        mix_rgb(base_bg, fg, 0.045)
     }
-    let row_sel = mix_rgb(base_bg, primary, if light { 0.16 } else { 0.14 })
-    let muted = mix_rgb(fg, base_bg, if light { 0.42 } else { 0.42 })
-    let faint = mix_rgb(fg, base_bg, if light { 0.62 } else { 0.64 })
-    let border = mix_rgb(base_bg, fg, if light { 0.16 } else { 0.13 })
-    let border_hi = mix_rgb(base_bg, fg, if light { 0.28 } else { 0.22 })
+    let row_sel = if light {
+        mix_rgb(base_bg, fg, 0.09)
+    } else {
+        mix_rgb(base_bg, fg, 0.095)
+    }
+    let muted = mix_rgb(fg, base_bg, if light { 0.44 } else { 0.45 })
+    let faint = mix_rgb(fg, base_bg, if light { 0.60 } else { 0.62 })
+    let border = mix_rgb(base_bg, fg, if light { 0.13 } else { 0.10 })
+    let border_hi = mix_rgb(base_bg, fg, if light { 0.19 } else { 0.15 })
     let warm = mix_rgb(alert, primary, 0.50)
 
     Palette {

@@ -30,7 +30,6 @@ pub fn frecency_key(e: Entry) -> str {
         .Window => ""
         .Shell => ""
         .Ophelia => ""
-        .Calc => ""
     }
 }
 

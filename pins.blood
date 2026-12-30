@@ -1,0 +1,298 @@
+namespace hemorrhagic
+
+// Persistent user-pinned items shown on startup peek (`~/.local/state/hemorrhagic/pins.json`).
+// Toggle pins live from the launcher with `Ctrl+Shift+p`, or edit `default_pins` / `pins.json` directly.
+
+pub struct PinItem {
+    pub kind: str
+    pub title: str
+    pub subtitle: str
+    pub value: str
+    pub extra: str
+    pub icon: str = ""
+}
+
+// Editable fallback pins used only when `~/.local/state/hemorrhagic/pins.json` does not exist yet.
+// Example entry:
+//   PinItem { kind: "app", title: "Alacritty", subtitle: "Terminal", value: "alacritty", extra: "alacritty.desktop" }
+//   PinItem { kind: "dir", title: "Projects", subtitle: "~/Projects", value: "${home}/Projects", extra: "" }
+//   PinItem { kind: "bookmark", title: "GitHub", subtitle: "github.com", value: "https://github.com", extra: "github.com" }
+pub fn default_pins(home: str) -> Vec<PinItem> {
+    let _ = home
+    []
+}
+
+priv fn pin_kind_str(kind: EntryKind) -> str {
+    match kind {
+        .App => "app"
+        .Bookmark => "bookmark"
+        .Web => "web"
+        .Tab => "bookmark"
+        .File => "file"
+        .Dir => "dir"
+        .Music => "music"
+        .Action => "action"
+        .Shell => "shell"
+        .Window => ""
+        .Clipboard => ""
+        .Process => ""
+        .Ophelia => ""
+    }
+}
+
+priv fn parse_pin_kind(raw: str) -> Option<EntryKind> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "app" => .Some(.App)
+        "bookmark" => .Some(.Bookmark)
+        "web" => .Some(.Web)
+        "file" => .Some(.File)
+        "dir" => .Some(.Dir)
+        "music" => .Some(.Music)
+        "action" => .Some(.Action)
+        "shell" => .Some(.Shell)
+        _ => .None
+    }
+}
+
+pub fn pin_key_of_pin(p: PinItem) -> str {
+    if p.kind.is_empty() || p.value.is_empty() { return "" }
+    "${p.kind}:${p.value}"
+}
+
+pub fn pin_key_of_entry(e: Entry) -> str {
+    let k = pin_kind_str(e.kind)
+    if k.is_empty() { return "" }
+    if e.kind is .Tab {
+        if e.extra.is_empty() { return "" }
+        return "bookmark:${e.extra}"
+    }
+    if e.kind is .Action && e.value.starts_with("internal:") {
+        return ""
+    }
+    if e.value.is_empty() { return "" }
+    "${k}:${e.value}"
+}
+
+pub fn entry_to_pin(e: Entry) -> Option<PinItem> {
+    let k = pin_kind_str(e.kind)
+    if k.is_empty() { return .None }
+    if e.kind is .Tab {
+        if e.extra.is_empty() { return .None }
+        let dom = domain_of(e.extra)
+        return .Some(PinItem {
+            kind: "bookmark"
+            title: e.title.clone()
+            subtitle: if dom.is_empty() { e.subtitle.clone() } else { dom.clone() }
+            value: e.extra.clone()
+            extra: dom
+        })
+    }
+    if e.kind is .Action && e.value.starts_with("internal:") {
+        return .None
+    }
+    if e.value.is_empty() { return .None }
+    .Some(PinItem {
+        kind: k
+        title: e.title.clone()
+        subtitle: e.subtitle.clone()
+        value: e.value.clone()
+        extra: e.extra.clone()
+        icon: e.icon.clone()
+    })
+}
+
+pub fn pin_to_entry(p: PinItem, home: str) -> Option<Entry> {
+    let .Some(kind) = parse_pin_kind(p.kind) else { return .None }
+    let is_dir = kind is .Dir
+    let val = if kind is .File || kind is .Dir { expand_home(p.value, home) } else { p.value.clone() }
+    let sub = if !p.subtitle.is_empty() {
+        p.subtitle.clone()
+    } else if kind is .File || kind is .Dir {
+        tilde_path(parent_of(val), home)
+    } else if kind is .Bookmark || kind is .Web {
+        domain_of(val)
+    } else {
+        ""
+    }
+    let hay = "${p.title} ${sub} ${val}"
+    let entry = make_entry(kind, p.title.clone(), move sub, move val, p.extra.clone(), hay, is_dir, 0u64, false)
+    entry.icon = p.icon.clone()
+    .Some(move entry)
+}
+
+pub fn pins_as_entries(pins: [PinItem], home: str, limit: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for p in pins {
+        if out.len() >= limit { break }
+        if pin_to_entry(p, home) is .Some(e) {
+            out.push(move e)
+        }
+    }
+    out
+}
+
+pub fn is_entry_pinned(pins: [PinItem], e: Entry) -> bool {
+    let key = pin_key_of_entry(e)
+    if key.is_empty() { return false }
+    for p in pins {
+        if pin_key_of_pin(p) == key { return true }
+    }
+    false
+}
+
+// Toggles pin state for `e`. Returns `.Some(true)` if pinned, `.Some(false)` if unpinned,
+// or `.None` if this entry kind cannot be pinned.
+pub fn toggle_pin(mut pins: Vec<PinItem>, e: Entry) -> Option<bool> {
+    let .Some(cand) = entry_to_pin(e) else { return .None }
+    let key = pin_key_of_pin(cand)
+    let found = false
+    let keep: Vec<PinItem> = Vec.with_capacity(pins.len())
+    for p in pins {
+        if pin_key_of_pin(p) == key {
+            found = true
+        } else {
+            keep.push(p.clone())
+        }
+    }
+    if found {
+        pins = move keep
+        return .Some(false)
+    }
+    keep.push(move cand)
+    pins = move keep
+    .Some(true)
+}
+
+priv fn pin_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            continue
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn serialize_pins_json(pins: [PinItem]) -> str {
+    let out = std.bytes.Bytes.with_capacity(pins.len() * 96u64 + 32u64)
+    out.push_str("{\n  \"pins\": [\n")
+    for i in 0..pins.len() {
+        let p = pins[i]
+        let ek = pin_json_escape(p.kind)
+        let et = pin_json_escape(p.title)
+        let es = pin_json_escape(p.subtitle)
+        let ev = pin_json_escape(p.value)
+        let ex = pin_json_escape(p.extra)
+        let ei = pin_json_escape(p.icon)
+        out.push_str("    {\"kind\": \"${ek}\", \"title\": \"${et}\", \"subtitle\": \"${es}\", \"value\": \"${ev}\", \"extra\": \"${ex}\", \"icon\": \"${ei}\"}")
+        if i + 1u64 < pins.len() {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    out.push_str("  ]\n}\n")
+    out.to_str() catch { std.Malformed { .. } => "{\"pins\":[]}\n" }
+}
+
+pub fn parse_pins_json(json_text: str) -> Vec<PinItem> {
+    let out: Vec<PinItem> = []
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() { return out }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    try {
+        if cur.opt_field("pins")? is .Some(arr) {
+            let acur = arr
+            loop {
+                let .Some(item) = acur.next_elem()? else { break }
+                let kind = std.text.ascii_lower_str(item.str_or("kind", "")?.trim())
+                let title = item.str_or("title", "")?.trim().clone()
+                let subtitle = item.str_or("subtitle", "")?.trim().clone()
+                let value = item.str_or("value", "")?.trim().clone()
+                let extra = item.str_or("extra", "")?.trim().clone()
+                let icon = item.str_or("icon", "")?.trim().clone()
+                if kind.is_empty() || title.is_empty() || value.is_empty() { continue }
+                if parse_pin_kind(kind) is .None { continue }
+                out.push(PinItem { kind, title, subtitle, value, extra, icon })
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    out
+}
+
+priv fn pins_dir(home: str) -> str {
+    "${home}/.local/state/hemorrhagic"
+}
+
+priv fn pins_path(home: str) -> str {
+    "${home}/.local/state/hemorrhagic/pins.json"
+}
+
+pub fn load_pins(home: str) -> Vec<PinItem> needs { std.sys.Fs } {
+    if home.is_empty() { return default_pins(home) }
+    let path = pins_path(home)
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return default_pins(home)
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return default_pins(home)
+        std.Malformed { .. } => return default_pins(home)
+    }
+    parse_pins_json(raw)
+}
+
+pub fn save_pins(home: str, pins: [PinItem]) needs { std.sys.Fs } {
+    if home.is_empty() { return }
+    let dir = pins_dir(home)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return }
+    let txt = serialize_pins_json(pins)
+    let dst = pins_path(home)
+    let tmp = "${dst}.tmp"
+    let wrote = try {
+        std.sys.Fs.write(tmp, std.bytes.of_str(txt))?
+        std.sys.Fs.rename(tmp, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "pins toggle, round-trip JSON, and convert tabs into bookmarks" {
+    let pins: Vec<PinItem> = []
+    let app = make_entry(.App, "Alacritty", "Terminal", "alacritty", "alacritty.desktop", "Alacritty", false, 0u64, false)
+    let tab = make_entry(.Tab, "NixOS", "nixos.org", "TAB1", "https://nixos.org", "NixOS", false, 0u64, false)
+    let win = make_entry(.Window, "Temp", "cls", "0x1", "cls", "Temp", false, 0u64, false)
+
+    assert toggle_pin(mut pins, app) is .Some(true)
+    assert is_entry_pinned(pins.view_of(), app)
+    assert toggle_pin(mut pins, tab) is .Some(true)
+    assert toggle_pin(mut pins, win) is .None
+
+    let json = serialize_pins_json(pins.view_of())
+    let loaded = parse_pins_json(json)
+    assert loaded.len() == 2u64
+    assert loaded[0].kind == "app" && loaded[0].value == "alacritty"
+    assert loaded[1].kind == "bookmark" && loaded[1].value == "https://nixos.org"
+
+    assert toggle_pin(mut pins, app) is .Some(false)
+    assert !is_entry_pinned(pins.view_of(), app)
+    assert pins.len() == 1u64
+}

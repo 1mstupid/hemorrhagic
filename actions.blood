@@ -45,13 +45,23 @@ priv fn clean_hex_addr(addr: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
-pub fn focus_hypr_window(hex_addr: str) needs { std.sys.Process } {
-    let hex = clean_hex_addr(hex_addr)
-    if hex.is_empty() { return }
-    let lua = "hl.dispatch(hl.dsp.focus({ window = \"address:0x${hex}\" }))"
+priv fn lua_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 || b == 0u8 { continue }
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn run_hypr_lua(lua: str) needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: "hyprctl"
-        args: ["eval", lua]
+        args: ["eval", lua.clone()]
         cwd: ""
         stdout: .Null
         stderr: .Null
@@ -61,6 +71,34 @@ pub fn focus_hypr_window(hex_addr: str) needs { std.sys.Process } {
         std.sys.IoError { .. } => return
         std.sys.Nonzero { .. } => return
     }
+}
+
+pub fn focus_hypr_window(hex_addr: str) needs { std.sys.Process } {
+    let hex = std.text.ascii_lower_str(clean_hex_addr(hex_addr))
+    if hex.is_empty() { return }
+    // Handles tiled, floating (`bring_to_top`), and special-workspace windows seamlessly.
+    let lua = "local t=nil; for _,w in pairs(hl.get_windows()) do if tostring(w.address):gsub(\"^0x\",\"\"):lower()==\"${hex}\" then t=w break end end; if t then local ws=t.workspace and t.workspace.name or \"\"; local sp=ws:match(\"^special:(.*)$\"); local opened=false; for _,m in pairs(hl.get_monitors()) do local cs=m.special_workspace and m.special_workspace.name and m.special_workspace.name:match(\"^special:(.*)$\"); if cs then if cs==sp then opened=true else hl.dispatch(hl.dsp.workspace.toggle_special({ name = cs })) end end end; if sp and not opened then hl.dispatch(hl.dsp.workspace.toggle_special({ name = sp })) end; hl.dispatch(hl.dsp.focus({ window = \"address:0x${hex}\" })); if t.floating then hl.dispatch(hl.dsp.window.bring_to_top()) end else hl.dispatch(hl.dsp.focus({ window = \"address:0x${hex}\" })) end"
+    run_hypr_lua(lua)
+}
+
+pub fn restore_hypr_origin(orig: HyprOrigin) needs { std.sys.Process } {
+    let hex = std.text.ascii_lower_str(clean_hex_addr(orig.win_addr))
+    let ws = lua_escape(orig.ws_name)
+    let sp = lua_escape(orig.special_name)
+    if hex.is_empty() && ws.is_empty() && sp.is_empty() { return }
+    let bring = if orig.win_floating { "hl.dispatch(hl.dsp.window.bring_to_top()); " } else { "" }
+    let focus_part = if !hex.is_empty() {
+        "hl.dispatch(hl.dsp.focus({ window = \"address:0x${hex}\" })); ${bring}"
+    } else {
+        ""
+    }
+    let ws_part = if !ws.is_empty() {
+        "hl.dispatch(hl.dsp.workspace.show({ workspace = \"${ws}\" })); "
+    } else {
+        ""
+    }
+    let lua = "local want_sp=\"${sp}\"; local has_sp=false; for _,m in pairs(hl.get_monitors()) do local cs=m.special_workspace and m.special_workspace.name and m.special_workspace.name:match(\"^special:(.*)$\"); if cs then if cs==want_sp and want_sp~=\"\" then has_sp=true else hl.dispatch(hl.dsp.workspace.toggle_special({ name = cs })) end end end; ${ws_part}if want_sp~=\"\" and not has_sp then hl.dispatch(hl.dsp.workspace.toggle_special({ name = want_sp })) end; ${focus_part}"
+    run_hypr_lua(lua)
 }
 
 pub fn close_hypr_window(hex_addr: str) needs { std.sys.Process } {
@@ -200,42 +238,352 @@ pub fn kill_process(pid: str, force: bool) needs { std.sys.Process } {
     }
 }
 
-pub fn decode_image_preview_rgba(path: str, w: u64, h: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process, std.sys.Fs } {
+pub struct DecodedPreview {
+    pub rgba: std.bytes.Bytes
+    pub w: u64
+    pub h: u64
+    pub orig_w: u64
+    pub orig_h: u64
+}
+
+pub fn is_image_file(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+        || low.ends_with(".gif")
+        || low.ends_with(".bmp")
+        || low.ends_with(".tif")
+        || low.ends_with(".tiff")
+        || low.ends_with(".avif")
+        || low.ends_with(".jxl")
+        || low.ends_with(".svg")
+        || low.ends_with(".ico")
+}
+
+pub fn is_video_file(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".mp4")
+        || low.ends_with(".mkv")
+        || low.ends_with(".webm")
+        || low.ends_with(".mov")
+        || low.ends_with(".avi")
+        || low.ends_with(".m4v")
+        || low.ends_with(".flv")
+        || low.ends_with(".wmv")
+}
+
+pub fn is_audio_file(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".mp3")
+        || low.ends_with(".flac")
+        || low.ends_with(".m4a")
+        || low.ends_with(".ogg")
+        || low.ends_with(".opus")
+        || low.ends_with(".wav")
+        || low.ends_with(".aac")
+        || low.ends_with(".wma")
+}
+
+pub fn is_archive_file(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".zip")
+        || low.ends_with(".tar")
+        || low.ends_with(".tar.gz")
+        || low.ends_with(".tgz")
+        || low.ends_with(".tar.xz")
+        || low.ends_with(".txz")
+        || low.ends_with(".tar.zst")
+        || low.ends_with(".tar.bz2")
+        || low.ends_with(".tbz2")
+}
+
+pub fn is_text_preview_file(path: str) -> bool {
+    let low = std.text.ascii_lower_str(basename_of(path))
+    if low == "readme" || low == "license" || low == "copying" || low == "makefile"
+        || low == "dockerfile" || low == "justfile" || low == "cmakelists.txt"
+        || low == ".gitignore" || low == ".gitattributes" || low == ".gitmodules"
+        || low == ".gitconfig" || low == ".bashrc" || low == ".zshrc" || low == ".profile"
+        || low == ".env" || low == ".editorconfig" {
+        return true
+    }
+    low.ends_with(".txt") || low.ends_with(".md") || low.ends_with(".mdx")
+        || low.ends_with(".log") || low.ends_with(".rst") || low.ends_with(".org")
+        || low.ends_with(".tex") || low.ends_with(".csv") || low.ends_with(".tsv")
+        || low.ends_with(".json") || low.ends_with(".jsonc") || low.ends_with(".toml")
+        || low.ends_with(".yaml") || low.ends_with(".yml") || low.ends_with(".ini")
+        || low.ends_with(".conf") || low.ends_with(".cfg") || low.ends_with(".kdl")
+        || low.ends_with(".xml") || low.ends_with(".desktop") || low.ends_with(".service")
+        || low.ends_with(".nix") || low.ends_with(".blood") || low.ends_with(".rs")
+        || low.ends_with(".py") || low.ends_with(".pyi") || low.ends_with(".js")
+        || low.ends_with(".mjs") || low.ends_with(".cjs") || low.ends_with(".jsx")
+        || low.ends_with(".ts") || low.ends_with(".mts") || low.ends_with(".tsx")
+        || low.ends_with(".c") || low.ends_with(".h") || low.ends_with(".cc")
+        || low.ends_with(".cpp") || low.ends_with(".hpp") || low.ends_with(".cxx")
+        || low.ends_with(".go") || low.ends_with(".zig") || low.ends_with(".lua")
+        || low.ends_with(".sh") || low.ends_with(".bash") || low.ends_with(".zsh")
+        || low.ends_with(".fish") || low.ends_with(".html") || low.ends_with(".htm")
+        || low.ends_with(".css") || low.ends_with(".scss") || low.ends_with(".sass")
+        || low.ends_with(".qml") || low.ends_with(".sql") || low.ends_with(".wgsl")
+        || low.ends_with(".glsl") || low.ends_with(".vue") || low.ends_with(".svelte")
+        || low.ends_with(".java") || low.ends_with(".kt") || low.ends_with(".rb")
+        || low.ends_with(".php") || low.ends_with(".swift") || low.ends_with(".hs")
+        || low.ends_with(".ml") || low.ends_with(".ex") || low.ends_with(".exs")
+        || low.ends_with(".lock")
+}
+
+pub fn file_type_icon(path: str) -> str {
+    let base = std.text.ascii_lower_str(basename_of(path))
+    if is_image_file(base) { return "󰥶" }
+    if is_video_file(base) { return "󰈫" }
+    if is_audio_file(base) { return "󰈣" }
+    if base.ends_with(".pdf") { return "󰈦" }
+    if is_archive_file(base) || base.ends_with(".7z") || base.ends_with(".rar")
+        || base.ends_with(".gz") || base.ends_with(".xz") || base.ends_with(".zst") || base.ends_with(".bz2") {
+        return "󰗄"
+    }
+    if base.ends_with(".ttf") || base.ends_with(".otf") || base.ends_with(".woff") || base.ends_with(".woff2") {
+        return "󰛖"
+    }
+    if base.ends_with(".db") || base.ends_with(".sqlite") || base.ends_with(".sqlite3") || base.ends_with(".sql") {
+        return "󰆼"
+    }
+    if base.ends_with(".csv") || base.ends_with(".tsv") || base.ends_with(".xlsx") || base.ends_with(".xls") || base.ends_with(".ods") {
+        return "󰈛"
+    }
+    if base.ends_with(".lock") { return "󰍁" }
+    if base.ends_with(".nix") { return "󱄅" }
+    if base.ends_with(".blood") { return "󰖌" }
+    if base.ends_with(".rs") { return "" }
+    if base.ends_with(".py") || base.ends_with(".pyi") { return "" }
+    if base.ends_with(".js") || base.ends_with(".mjs") || base.ends_with(".cjs") || base.ends_with(".jsx") { return "" }
+    if base.ends_with(".ts") || base.ends_with(".mts") || base.ends_with(".tsx") { return "" }
+    if base.ends_with(".json") || base.ends_with(".jsonc") { return "" }
+    if base.ends_with(".md") || base.ends_with(".mdx") { return "" }
+    if base.ends_with(".sh") || base.ends_with(".bash") || base.ends_with(".zsh") || base.ends_with(".fish") { return "" }
+    if base.starts_with(".git") { return "" }
+    if base.ends_with(".c") || base.ends_with(".h") || base.ends_with(".cc") || base.ends_with(".cpp") || base.ends_with(".hpp") || base.ends_with(".cxx") { return "" }
+    if base.ends_with(".lua") { return "" }
+    if base.ends_with(".html") || base.ends_with(".htm") { return "" }
+    if base.ends_with(".css") || base.ends_with(".scss") || base.ends_with(".sass") { return "" }
+    if base.ends_with(".toml") || base.ends_with(".yaml") || base.ends_with(".yml")
+        || base.ends_with(".ini") || base.ends_with(".conf") || base.ends_with(".cfg")
+        || base.ends_with(".kdl") || base.ends_with(".qml") || base.ends_with(".env")
+        || base.ends_with(".desktop") || base.ends_with(".service") || base == ".editorconfig" {
+        return "󰢻"
+    }
+    if base.ends_with(".go") || base.ends_with(".zig") || base.ends_with(".java")
+        || base.ends_with(".kt") || base.ends_with(".rb") || base.ends_with(".php")
+        || base.ends_with(".swift") || base.ends_with(".hs") || base.ends_with(".ml")
+        || base.ends_with(".ex") || base.ends_with(".exs") || base.ends_with(".wgsl")
+        || base.ends_with(".glsl") || base.ends_with(".xml") || base.ends_with(".vue")
+        || base.ends_with(".svelte") || base == "makefile" || base == "dockerfile" || base == "justfile" {
+        return "󰈮"
+    }
+    if base.ends_with(".txt") || base.ends_with(".log") || base.ends_with(".rst")
+        || base.ends_with(".org") || base.ends_with(".tex") || base.ends_with(".doc")
+        || base.ends_with(".docx") || base.ends_with(".odt") || base == "readme" || base == "license" {
+        return "󰈙"
+    }
+    "󰈤"
+}
+
+pub fn decode_video_preview(path: str, max_w: u64, max_h: u64) -> Option<DecodedPreview> needs { std.sys.Process, std.sys.Fs } {
     if path.is_empty() { return .None }
-    let tmp = "/tmp/hemorrhagic-prev.rgba"
-    let geom = "${w}x${h}"
-    let cmd = std.sys.Command {
-        program: "magick"
-        args: [
-            path.clone(),
-            "-auto-orient",
-            "-thumbnail", geom.clone(),
-            "-gravity", "center",
-            "-background", "none",
-            "-extent", geom,
-            "-depth", "8",
-            "rgba:${tmp}",
-        ]
+    let frame_png = "/tmp/hemorrhagic-vid-frame.png"
+    let _ = try { std.sys.Fs.remove(frame_png)? } catch { std.sys.IoError { .. } => () }
+    let cmd1 = std.sys.Command {
+        program: "ffmpeg"
+        args: ["-y", "-v", "error", "-ss", "00:00:01", "-i", path.clone(), "-frames:v", "1", "-vf", "scale=min(792\\,iw):-2", frame_png.clone()]
         cwd: ""
         stdout: .Null
         stderr: .Null
-        timeout_ns: 1500000000u64
+        timeout_ns: 2000000000u64
     }
     let ok = try {
-        let _ = std.sys.Process.run(cmd)?
-        true
+        let _ = std.sys.Process.run(cmd1)?
+        std.sys.Fs.exists(frame_png) catch { std.sys.IoError { .. } => false }
     } catch {
         std.sys.IoError { .. } => false
         std.sys.Nonzero { .. } => false
     }
-    if !ok { return .None }
+    if !ok {
+        let cmd0 = std.sys.Command {
+            program: "ffmpeg"
+            args: ["-y", "-v", "error", "-i", path.clone(), "-frames:v", "1", "-vf", "scale=min(792\\,iw):-2", frame_png.clone()]
+            cwd: ""
+            stdout: .Null
+            stderr: .Null
+            timeout_ns: 2000000000u64
+        }
+        let ok0 = try {
+            let _ = std.sys.Process.run(cmd0)?
+            std.sys.Fs.exists(frame_png) catch { std.sys.IoError { .. } => false }
+        } catch {
+            std.sys.IoError { .. } => false
+            std.sys.Nonzero { .. } => false
+        }
+        if !ok0 { return .None }
+    }
+    let res = decode_image_preview(frame_png, max_w, max_h)
+    let _ = try { std.sys.Fs.remove(frame_png)? } catch { std.sys.IoError { .. } => () }
+    res
+}
+
+pub fn read_text_file_preview(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if bytes.len() == 0u64 { return .None }
+    let view = bytes.view_of()
+    let check_n = if view.len() > 512u64 { 512u64 } else { view.len() }
+    for i in 0..check_n {
+        if view[i] == 0u8 { return .None }
+    }
+    .Some(std.text.from_utf8_lossy(view))
+}
+
+pub fn read_dir_preview_lines(dir: str, max_items: u64) -> Option<(Vec<str>, u64)> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    let dirs_n: Vec<str> = []
+    let files_n: Vec<str> = []
+    for de in entries {
+        if de.name == ".git" { continue }
+        if de.kind is std.sys.FileKind.Dir {
+            dirs_n.push(de.name.clone())
+        } else {
+            files_n.push(de.name.clone())
+        }
+    }
+    let total = dirs_n.len() + files_n.len()
+    if total == 0u64 {
+        return .Some((["(empty directory)"], 0u64))
+    }
+    dirs_n.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    files_n.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    let out: Vec<str> = []
+    for d in dirs_n {
+        if out.len() >= max_items { break }
+        out.push("󰉖  ${truncate_text(d, 40u64)}")
+    }
+    for f in files_n {
+        if out.len() >= max_items { break }
+        let ic = file_type_icon(f)
+        out.push("${ic}  ${truncate_text(f, 40u64)}")
+    }
+    if total > out.len() && out.len() > 0u64 {
+        let rem = total - out.len() + 1u64
+        let last_ix = out.len() - 1u64
+        out[last_ix] = "… +${rem} more"
+    }
+    .Some((move out, total))
+}
+
+pub fn read_archive_preview_lines(path: str, max_items: u64) -> Option<(Vec<str>, u64)> needs { std.sys.Process } {
+    if path.is_empty() { return .None }
+    let low = std.text.ascii_lower_str(path)
+    let cmd = if low.ends_with(".zip") {
+        std.sys.Command {
+            program: "unzip"
+            args: ["-Z1", path.clone()]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Null
+            timeout_ns: 1200000000u64
+        }
+    } else {
+        std.sys.Command {
+            program: "tar"
+            args: ["-tf", path.clone()]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Null
+            timeout_ns: 1200000000u64
+        }
+    }
+    let out_run = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let total: u64 = 0u64
+    let lines: Vec<str> = []
+    for raw_ln in out_run.stdout.lines() {
+        let t = raw_ln.trim()
+        if t.is_empty() { continue }
+        total += 1u64
+        if lines.len() < max_items {
+            let ic = if t.ends_with("/") { "󰉖" } else { file_type_icon(t) }
+            lines.push("${ic}  ${truncate_text(t, 40u64)}")
+        }
+    }
+    if total == 0u64 { return .None }
+    if total > lines.len() && lines.len() > 0u64 {
+        let rem = total - lines.len() + 1u64
+        let last_ix = lines.len() - 1u64
+        lines[last_ix] = "… +${rem} more"
+    }
+    .Some((move lines, total))
+}
+
+pub fn decode_image_preview(path: str, max_w: u64, max_h: u64) -> Option<DecodedPreview> needs { std.sys.Process, std.sys.Fs } {
+    if path.is_empty() || max_w == 0u64 || max_h == 0u64 { return .None }
+    let tmp = "/tmp/hemorrhagic-prev.rgba"
+    let src = if path.contains("[") || path.contains("]") { path.clone() } else { "${path}[0]" }
+    let geom = "${max_w}x${max_h}>"
+    let cmd = std.sys.Command {
+        program: "magick"
+        args: [
+            "-background", "none",
+            src,
+            "-auto-orient",
+            "-print", "%w %h ",
+            "-thumbnail", geom,
+            "-print", "%w %h\n",
+            "-alpha", "on",
+            "-colorspace", "sRGB",
+            "-depth", "8",
+            "rgba:${tmp}",
+        ]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 2000000000u64
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let lines = out.stdout.trim().lines()
+    if lines.len() == 0u64 {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 4u64 {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
+    let orig_w = std.num.parse_u64(parts[0].trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    let orig_h = std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    let w = std.num.parse_u64(parts[2].trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    let h = std.num.parse_u64(parts[3].trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    if w == 0u64 || h == 0u64 || w > max_w || h > max_h {
+        let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+        return .None
+    }
     let expect = w * h * 4u64
     let bytes = std.sys.Fs.read_regular_bounded(tmp, expect + 64u64) catch {
-        std.sys.IoError { .. } => return .None
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+            return .None
+        }
     }
     let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
     if bytes.len() != expect { return .None }
-    .Some(move bytes)
+    .Some(DecodedPreview { rgba: move bytes, w, h, orig_w, orig_h })
 }
 
 pub fn entry_copy_value(e: Entry) -> str {
@@ -247,7 +595,6 @@ pub fn entry_copy_value(e: Entry) -> str {
         .Shell => e.value.clone()
         .Action => e.value.clone()
         .Ophelia => e.value.clone()
-        .Calc => e.value.clone()
         .Clipboard => if e.value.starts_with("txt:") { e.value[4..e.value.len()].clone() } else { e.title.clone() }
         .Process => e.value.clone()
         .Music => if !e.extra.is_empty() { "${e.extra} - ${e.title}" } else { e.title.clone() }
@@ -363,9 +710,6 @@ pub fn activate_entry(e: Entry, shift_pressed: bool, ctrl_pressed: bool, idx: In
                 }
             }
         }
-        .Calc => {
-            copy_to_clipboard(e.value)
-        }
         .File => {
             if shift_pressed {
                 open_in_terminal(e.value, false)
@@ -386,4 +730,18 @@ pub fn activate_entry(e: Entry, shift_pressed: bool, ctrl_pressed: bool, idx: In
             spawn_detached(e.value)
         }
     }
+}
+
+test "file_type_icon and preview classifiers recognize code, media, archives, and configs" {
+    assert file_type_icon("/home/waltz/flake.nix") == "󱄅"
+    assert file_type_icon("/home/waltz/main.blood") == "󰖌"
+    assert file_type_icon("/home/waltz/lib.rs") == ""
+    assert file_type_icon("/home/waltz/doc.pdf") == "󰈦"
+    assert file_type_icon("/home/waltz/clip.mp4") == "󰈫"
+    assert file_type_icon("/home/waltz/song.flac") == "󰈣"
+    assert file_type_icon("/home/waltz/pack.tar.zst") == "󰗄"
+    assert is_video_file("/tmp/demo.mkv") && !is_video_file("/tmp/demo.png")
+    assert is_archive_file("/tmp/a.tar.gz") && is_archive_file("/tmp/a.zip")
+    assert is_text_preview_file("/tmp/main.blood") && is_text_preview_file("/tmp/Makefile")
+    assert !is_text_preview_file("/tmp/demo.mp4")
 }

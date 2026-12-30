@@ -2,7 +2,7 @@
 
 Minimal, native Wayland (`wlr-layer-shell`) desktop launcher written in [Blood](https://github.com/anomalyco/blood) (`v0.0.26`).
 
-Initial state is a blank matte input bar (`Maple Mono NL NF`, themed from `~/.local/state/colors.ini`); results appear on a tightly hugged dropdown panel underneath only when typing, activating a scope chord, or peeking with `Down`.
+Initial state is a blank matte input bar (`SFRounded Nerd Font`, themed from `~/.local/state/colors.ini`); results expand smoothly inside the same squircle card when typing, activating a scope chord, or peeking with `Down`.
 
 ## Features
 
@@ -11,7 +11,7 @@ Initial state is a blank matte input bar (`Maple Mono NL NF`, themed from `~/.lo
 - **Native loopback TCP clients** (no `xdg-open` / `curl` / `mpc` spawn tax):
   - **Helium CDP** (`127.0.0.1:9222`): live tab search/switch/close and ~3–9 ms direct tab opening (`PUT /json/new`) with Hyprland focus.
   - **MPD** (`127.0.0.1:6600` / `$MPD_HOST`): ~1 ms library indexing (`listallinfo`) and atomic play / queue-next / queue-add.
-- **Unified providers**: Hyprland windows (Alt-tab `focusHistoryID` order), desktop apps, Helium live tabs & bookmarks, direct URLs & bangs (`~/.local/xdg/config/launcher-bangs.json`), broot-style home file search + live `~/` path browsing, MPD tracks, Lumin shell actions + custom aliases, Clipboard history (`%` / `Ctrl+v`, with native GPU image preview card + `imv` popout), native `/proc` Processes (`$` / `Ctrl+p`), Ophelia quick-ask (`?`), debounced `qalc` calculator (`=`), and compound-safe shell runner (`>`).
+- **Unified providers**: Hyprland windows (Alt-tab `focusHistoryID` order, including floating & special-workspace windows, with live preview & revert on `Esc` and matched app icons), desktop apps (with disk-cached XDG theme icons in `~/.cache/hemorrhagic/icons/`), Helium live tabs (with live preview & revert on `Esc`) & bookmarks (with cached favicons from Helium's local `Favicons` DB + CDP fallback), direct URLs & bangs (`~/.local/xdg/config/launcher-bangs.json`), broot-style home file search (compact byte-arena index, per-filetype Nerd Font icons) + live `~/` path browsing, MPD tracks, Lumin shell actions + custom aliases, Clipboard history (`%` / `Ctrl+v`), dedicated non-focusing `wlr-layer-shell` side popout for images, video frames (`ffmpeg`), code/text files, folder listings, archive contents, and long clipboard texts, native `/proc` Processes (`$` / `Ctrl+p`), Ophelia quick-ask (`?`), user-pinned startup items (`~/.local/state/hemorrhagic/pins.json`), and compound-safe shell runner (`>`).
 
 ## Usage
 
@@ -37,20 +37,20 @@ hemorrhagic --bench  # index + 1,000-query benchmark on live corpus
 | `Ctrl+d` | — | Desktop applications |
 | `Ctrl+m` | `#` | MPD music tracks |
 | `Ctrl+;` | `!` | Lumin shell actions & custom aliases |
-| `Ctrl+v` | `%` | Clipboard history (text, links, images w/ live GPU preview) |
+| `Ctrl+v` | `%` | Clipboard history (images & long texts w/ side layer-shell popout; `Ctrl+Shift+v` pastes into the input bar) |
 | `Ctrl+p` | `$` | Running processes (`/proc`, sorted by RSS) |
 | `Ctrl+s` | `>` | Run shell command |
 | — | `?` | Ask Ophelia (`Shift+Enter` asks in background) |
-| — | `=` | Evaluate math via `qalc` (`Enter` copies result) |
 | `Tab` / `Shift+Tab` | — | Cycle scopes forward / backward |
 
 ### Navigation & Actions
 
 | Key | Action |
 |---|---|
-| `Down` / `Up`, `Ctrl+j` / `k` | Move selection (`Down` / `Ctrl+j` on blank bar peeks panel open; `Down`, `Enter` alt-tabs to previous window) |
-| `Ctrl+i` | Toggle homerow hint mode (`a s d f j k l ;` to launch row 1–8; `Shift` + key for secondary action). Enabled automatically when opening any scope, peeking (`Down`), or drilling into a folder; press `Esc` or `Ctrl+i` to switch to typing/filtering |
-| `Enter` | Primary action (launch / focus / open / drill dir / play track / restore clip / `SIGTERM` proc / copy calc) |
+| `Down` / `Up`, `Ctrl+j` / `k` | Move selection (`Down` / `Ctrl+j` on blank bar peeks panel open showing pins, or recent windows/apps if unpinned; live-previews windows & tabs inside Window/Tab scopes) |
+| `jk` / `Ctrl+i` | Enter homerow hint mode (`a s d f j k l ;` to launch row 1–8; `Shift` + key for secondary action). Fast `jk` chord (~200 ms) strips the `j` and activates hints anywhere (or peeks pins + hints from blank bar); `Esc` or `Ctrl+i` exits hint mode |
+| `Ctrl+Shift+p` | Pin / unpin selected item to startup pins (`~/.local/state/hemorrhagic/pins.json`, or edit `default_pins` in `pins.blood`) |
+| `Enter` | Primary action (launch / focus / open / drill dir / play track / restore clip / `SIGTERM` proc) |
 | `Shift+Enter` | Secondary action (queue track next / open file in Alacritty / open clip image in `imv` / `SIGKILL` proc / web fallback / Ophelia background) |
 | `Ctrl+Enter` | Append music track to MPD queue |
 | `Ctrl+l` / `Ctrl+h` (or `Right` / `Left` when query empty) | Drill into folder (or file's parent) / step up directory |
@@ -58,9 +58,10 @@ hemorrhagic --bench  # index + 1,000-query benchmark on live corpus
 | `Ctrl+x` | Close selected Hyprland window / Helium tab, or `SIGTERM` selected process |
 | `Ctrl+e` / `Ctrl+o` | Open selected file/folder in `nvim` / `alacritty` |
 | `Ctrl+y` / `Ctrl+c` | Copy selected path, URL, PID, command, or track to Wayland clipboard (`wl-copy`) |
+| `Ctrl+Shift+v` | Paste Wayland clipboard text into the search bar |
 | `Ctrl+u` | Clear query / reset scope |
-| `Ctrl+r` | Reload theme & re-index all providers |
-| `Esc` | Exit hint mode, or dismiss launcher |
+| `Ctrl+r` | Reload theme, pins & re-index all providers |
+| `Esc` | Exit hint mode, or dismiss launcher (reverting any live-previewed window/tab) |
 
 ## Build & NixOS
 

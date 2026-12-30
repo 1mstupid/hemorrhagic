@@ -11,22 +11,23 @@ namespace hemorrhagic
 //   - `hemorrhagic`          : standalone one-shot layer-shell window
 //   - `hemorrhagic --bench`  : live corpus indexing + 1,000-query microsecond benchmark
 
-pub const PANEL_W: f32 = 580.0
-pub const PANEL_H: f32 = 540.0
+pub const PANEL_W: f32 = 608.0
+pub const PANEL_H: f32 = 520.0
+pub const SHADOW_X: f32 = 26.0
+pub const SHADOW_TOP: f32 = 20.0
 pub const VISIBLE_ROWS: u64 = 8u64
-priv const PREV_W: u64 = 240u64
-priv const PREV_H: u64 = 140u64
-priv const CALC_DEBOUNCE_NS: u64 = 100000000u64 // 100ms qalc debounce
+priv const JK_CHORD_NS: u64 = 200000000u64 // 200ms better-escape style `jk` chord for hint mode
 priv const HINT_LABELS: [str; 8] = ["a", "s", "d", "f", "j", "k", "l", ";"]
 
-// User font slots (>= ui.FACE_USER = 16) registered to Maple Mono NL NF on startup.
+// User font slots (>= ui.FACE_USER = 16): only 2 weights registered (Regular + Medium)
+// to save ~18 MB of mmapped OTF RSS while preserving crisp visual hierarchy.
 pub const FACE_REG: u8 = ui.FACE_USER
 pub const FACE_MED: u8 = ui.FACE_USER + 1u8
-pub const FACE_SEMI: u8 = ui.FACE_USER + 2u8
-pub const FACE_BOLD: u8 = ui.FACE_USER + 3u8
+pub const FACE_SEMI: u8 = FACE_MED
+pub const FACE_BOLD: u8 = FACE_MED
 
 priv const EV_IPC: u32 = 99u32
-priv const BG_REINDEX_NS: u64 = 45000000000u64 // 45s lazy reindex cadence after hide
+priv const BG_REINDEX_NS: u64 = 300000000000u64 // 5m lazy reindex cadence while hidden
 
 @derive(Eq)
 pub enum Msg {
@@ -37,6 +38,7 @@ pub enum Msg {
     CycleScope { reverse: bool }
     StartBrowseHome
     ToggleHint
+    TogglePin
     Activate { shift: bool, ctrl: bool }
     ClickRow { index: u64 }
     DrillIn
@@ -61,15 +63,20 @@ pub struct AppState {
     pub selected: u64 = 0u64
     pub scroll_off: u64 = 0u64
     pub hint_mode: bool = false
+    pub last_j_ns: u64 = 0u64
+    pub last_j_pos: u64 = 0u64
     pub browse_dir: str = ""
     pub path_dir_cached: str = ""
     pub path_entries: Vec<Entry> = []
-    pub calc_expr_cached: str = ""
-    pub calc_ans_cached: str = ""
-    pub calc_pending_expr: str = ""
-    pub calc_change_ns: u64 = 0u64
-    pub preview_path: str = ""
-    pub preview_img: ui.ImageId = ui.ImageId.none()
+    pub orig_hypr: HyprOrigin = HyprOrigin {}
+    pub orig_tab_id: str = ""
+    pub did_preview_win: bool = false
+    pub did_preview_tab: bool = false
+    pub last_preview_win: str = ""
+    pub last_preview_tab: str = ""
+    pub icon_ids: Map<str, ui.ImageId> = Map.new()
+    pub icon_failed: Set<str> = Set.new()
+    pub icon_theme_light: bool = false
     pub now_sec: i64 = 0i64
     pub peek_open: bool = false
     pub status_msg: str = ""
@@ -87,23 +94,22 @@ pub struct AppState {
 
 priv fn search_field_id() -> ui.Id {
     let root_id = ui.Id.child(ui.Id.root(), "root")
-    let bar_id = ui.Id.child(root_id, "bar")
+    let shell_id = ui.Id.child(root_id, "shell")
+    let bar_id = ui.Id.child(shell_id, "bar")
     ui.Id.child(bar_id, "search")
 }
 
 priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
-    let fam = "Maple Mono NL NF"
+    let fam = "SFRounded Nerd Font"
     let _ = sh.font(FACE_REG, fam, 0u8)
     let _ = sh.font(FACE_MED, fam, 1u8)
-    let _ = sh.font(FACE_SEMI, fam, 2u8)
-    let _ = sh.font(FACE_BOLD, fam, 3u8)
 }
 
 priv fn is_panel_open(s: AppState) -> bool {
     !s.query.is_empty() || !(s.scope is .Unified) || !s.browse_dir.is_empty() || s.peek_open
 }
 
-priv fn recompute(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+priv fn recompute(mut s: AppState) needs { std.sys.Fs } {
     let (eff_mode, term) = resolve_mode(s.scope, s.query)
     if !s.browse_dir.is_empty() {
         if s.path_dir_cached != s.browse_dir {
@@ -111,29 +117,16 @@ priv fn recompute(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
             s.path_dir_cached = s.browse_dir.clone()
         }
         let synth = "${s.browse_dir}/${s.query.trim()}"
-        s.results = rank_scoped(mut s.matcher, s.idx, .PathBrowse, synth, s.path_entries.view_of(), "", s.now_sec, 40u64)
+        s.results = rank_scoped(mut s.matcher, s.idx, .PathBrowse, synth, s.path_entries.view_of(), s.now_sec, 40u64)
     } else if eff_mode is .PathBrowse {
         let sp = split_path_query(term, s.idx.home)
         if s.path_dir_cached != sp.dir {
             s.path_entries = list_directory(sp.dir, s.idx.home)
             s.path_dir_cached = sp.dir
         }
-        s.results = rank_scoped(mut s.matcher, s.idx, .PathBrowse, term, s.path_entries.view_of(), "", s.now_sec, 40u64)
-    } else if eff_mode is .Calc {
-        if term.is_empty() {
-            s.calc_expr_cached = ""
-            s.calc_ans_cached = ""
-            s.calc_pending_expr = ""
-            s.calc_change_ns = 0u64
-        } else if s.calc_expr_cached != term {
-            s.calc_pending_expr = term.clone()
-            s.calc_change_ns = std.perf.now_ns()
-        }
-        s.results = rank_scoped(mut s.matcher, s.idx, s.scope, s.query, [], s.calc_ans_cached, s.now_sec, 40u64)
+        s.results = rank_scoped(mut s.matcher, s.idx, .PathBrowse, term, s.path_entries.view_of(), s.now_sec, 40u64)
     } else {
-        s.calc_pending_expr = ""
-        s.calc_change_ns = 0u64
-        s.results = rank_scoped(mut s.matcher, s.idx, s.scope, s.query, [], "", s.now_sec, 40u64)
+        s.results = rank_scoped(mut s.matcher, s.idx, s.scope, s.query, [], s.now_sec, 40u64)
     }
     s.selected = 0u64
     s.scroll_off = 0u64
@@ -159,26 +152,6 @@ priv fn set_query_msg(move value: str) -> Msg {
     Msg.QueryChanged { value: move value }
 }
 
-priv fn scope_accent(p: Palette, sc: QueryMode, browsing: bool) -> ui.Color {
-    if browsing { return p.secondary }
-    match sc {
-        .Unified => p.accent
-        .Windows => p.alert
-        .Tabs => p.warm
-        .Files => p.secondary
-        .Bookmarks => p.fg
-        .Apps => p.accent
-        .Music => p.secondary
-        .Actions => p.warm
-        .Clipboard => p.accent
-        .Processes => p.alert
-        .Ophelia => p.accent
-        .Calc => p.secondary
-        .PathBrowse => p.secondary
-        .Shell => p.alert
-    }
-}
-
 priv fn parse_hint_byte(b: u8) -> Option<(u64, bool)> {
     match b {
         97u8 => .Some((0u64, false))   // a
@@ -201,13 +174,141 @@ priv fn parse_hint_byte(b: u8) -> Option<(u64, bool)> {
     }
 }
 
-priv fn find_inserted_byte(old_q: str, new_q: str) -> Option<u8> {
+priv fn find_inserted_at(old_q: str, new_q: str) -> Option<(u64, u8)> {
     if new_q.len() != old_q.len() + 1u64 { return .None }
     let i: u64 = 0u64
     while i < old_q.len() && old_q.byte(i) == new_q.byte(i) {
         i += 1u64
     }
-    .Some(new_q.byte(i))
+    let j = i
+    while j < old_q.len() {
+        if old_q.byte(j) != new_q.byte(j + 1u64) { return .None }
+        j += 1u64
+    }
+    .Some((i, new_q.byte(i)))
+}
+
+priv fn lookup_entry_icon_img(s: AppState, e: Entry) -> Option<ui.ImageId> {
+    let key = if e.kind is .App || e.kind is .Window {
+        resolve_entry_icon_name(e, s.idx.class_icons)
+    } else if e.kind is .Tab || e.kind is .Bookmark || e.kind is .Web {
+        let (k, _, _, _) = entry_favicon_spec(e)
+        k
+    } else {
+        ""
+    }
+    if key.is_empty() { return .None }
+    let id = s.icon_ids.get(key) catch { NotFound {} => return .None }
+    if id.is_none() { return .None }
+    .Some(id)
+}
+
+priv fn release_icon_cache(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    s.icon_ids.for_each { _, id =>
+        if !id.is_none() {
+            sh.release_image(id)
+        }
+    }
+    s.icon_ids = Map.new()
+    s.icon_failed = Set.new()
+}
+
+priv fn sync_visible_icons(mut s: AppState, mut sh: ui.Window, mut scene: ui.Scene<Msg>) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.icon_theme_light != s.pal.light {
+        release_icon_cache(mut s, mut sh)
+        s.icon_theme_light = s.pal.light
+        scene.invalidate()
+    }
+    if !s.visible || !is_panel_open(s) || s.results.len() == 0u64 { return }
+    let end = s.scroll_off + VISIBLE_ROWS
+    let stop = if end > s.results.len() { s.results.len() } else { end }
+    let uploaded = false
+    for i in s.scroll_off..stop {
+        let e = s.results[i]
+        if e.kind is .App || e.kind is .Window {
+            let name = resolve_entry_icon_name(e, s.idx.class_icons)
+            if name.is_empty() { continue }
+            if s.icon_ids.contains(name) || s.icon_failed.contains(name) { continue }
+            if !icon_cache_budget_ok(s.icon_ids.len()) { break }
+            let src = resolve_icon_path(name, s.idx.home, s.pal.light)
+            if src.is_empty() {
+                s.icon_failed.insert(name)
+                continue
+            }
+            if load_or_decode_icon_rgba(src, s.idx.home) is .Some(rgba) {
+                let img_id = sh.upload_image(rgba.view_of(), ICON_PX, ICON_PX)
+                if !img_id.is_none() {
+                    s.icon_ids.insert(name, img_id)
+                    uploaded = true
+                } else {
+                    s.icon_failed.insert(name)
+                }
+            } else {
+                s.icon_failed.insert(name)
+            }
+        } else if e.kind is .Tab || e.kind is .Bookmark || e.kind is .Web {
+            let (key, fav_url, page_url, dom) = entry_favicon_spec(e)
+            if key.is_empty() { continue }
+            if s.icon_ids.contains(key) || s.icon_failed.contains(key) { continue }
+            if !icon_cache_budget_ok(s.icon_ids.len()) { break }
+            if load_or_fetch_favicon_rgba(key, fav_url, page_url, dom, s.idx.home) is .Some(rgba) {
+                let img_id = sh.upload_image(rgba.view_of(), ICON_PX, ICON_PX)
+                if !img_id.is_none() {
+                    s.icon_ids.insert(key, img_id)
+                    uploaded = true
+                } else {
+                    s.icon_failed.insert(key)
+                }
+            } else {
+                s.icon_failed.insert(key)
+            }
+        }
+    }
+    if uploaded {
+        scene.invalidate()
+    }
+}
+
+priv fn entry_icon(e: Entry) -> str {
+    match e.kind {
+        .App => "󱇙"
+        .Window => "󰖯"
+        .Tab => "󰓩"
+        .Bookmark => "󰃃"
+        .Web => "󰖟"
+        .File => file_type_icon(e.value)
+        .Dir => "󰉖"
+        .Music => "󰝚"
+        .Action => "󰢻"
+        .Clipboard => if e.value.starts_with("img:") { "󰥶" } else { "󰅌" }
+        .Process => ""
+        .Ophelia => "󰙴"
+        .Shell => ""
+    }
+}
+
+priv fn section_title(mode: QueryMode, browsing: bool, browse_dir: str, home: str, showing_pins: bool, query_empty: bool) -> str {
+    if browsing {
+        return truncate_text(tilde_path(browse_dir, home), 42u64)
+    }
+    if showing_pins {
+        return "Pinned"
+    }
+    match mode {
+        .Unified => if query_empty { "Recent" } else { "" }
+        .Windows => "Windows"
+        .Tabs => "Tabs"
+        .Files => "Files"
+        .Bookmarks => "Bookmarks"
+        .Apps => "Applications"
+        .Music => "Music"
+        .Actions => "Actions"
+        .Clipboard => "Clipboard"
+        .Processes => "Processes"
+        .Ophelia => "Ophelia"
+        .PathBrowse => "Directory"
+        .Shell => "Shell"
+    }
 }
 
 priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
@@ -215,120 +316,136 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     let (eff_mode, _) = resolve_mode(s.scope, s.query)
     let browsing = !s.browse_dir.is_empty()
     let panel_open = is_panel_open(s)
-    let accent_live = scope_accent(p, eff_mode, browsing)
-    let tag_txt = if browsing {
-        truncate_text(tilde_path(s.browse_dir, s.idx.home), 22u64)
-    } else {
-        scope_label(eff_mode, false)
-    }
-    let show_kind_tag = !browsing && (eff_mode is .Unified)
+    let showing_pins = panel_open && !browsing && (eff_mode is .Unified) && s.query.is_empty() && s.idx.pins.len() > 0u64
+    let sec_lbl = section_title(eff_mode, browsing, s.browse_dir, s.idx.home, showing_pins, s.query.is_empty())
 
-    // Transparent outer wrapper so initial state is purely the floating bar (zero dead chrome).
+    // Transparent outer wrapper with margin so the card's soft Gaussian drop shadow never clips.
     let root_style = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: SHADOW_X, top: SHADOW_TOP, right: SHADOW_X, bottom: 34.0, specified: true }
     })
+
+    // Single unified squircle matte card (hugs the search input when closed, expands smoothly when open).
+    let shell_style = v.style(ui.Style {
+        bg: .Some(p.bg)
+        radius: 16.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(p.border)
+        pad: ui.Insets.all(10.0)
+        clip_children: true
+        shadow_blur: 10.0
+        shadow_dy: 6.0
+        shadow_alpha: if p.light { 0.14 } else { 0.42 }
+    })
+
+    // Inset rounded search well at the top of the card.
     let bar_style = v.style(ui.Style {
         bg: .Some(p.bar_bg)
-        radius: 8.0
-        corners: .Rounded
+        radius: 10.0
+        corners: .Squircle
         border_w: 1.0
-        border: .Some(if !tag_txt.is_empty() { accent_live } else { p.border_hi })
-        pad: ui.Insets { left: 12.0, top: 4.0, right: 14.0, bottom: 4.0, specified: true }
+        border: .Some(p.border_hi)
+        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
-    let tick_style = v.style(ui.Style {
-        bg: .Some(accent_live)
-        radius: 1.5
-        corners: .Rounded
-    })
-    let scope_chip = v.style(ui.Style {
-        bg: .Some(p.surface)
-        radius: 4.0
-        corners: .Rounded
-        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0, specified: true }
-    })
-    let scope_txt = v.style(ui.Style {
-        color: .Some(accent_live)
-        font: ui.Font { size_pt: 10.0, face: FACE_SEMI }
+    let search_icon = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: ui.Font { size_pt: 13.5, face: FACE_REG }
     })
     let field_style = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         border_w: 0.0
         color: .Some(p.fg)
-        caret_ink: .Some(accent_live)
-        font: ui.Font { size_pt: 13.0, face: FACE_MED }
+        caret_ink: .Some(p.accent)
+        font: ui.Font { size_pt: 13.5, face: FACE_MED }
     })
-    let count_txt = v.style(ui.Style {
-        color: .Some(p.faint)
-        font: ui.Font { size_pt: 10.0, face: FACE_REG, tabular_digits: true }
+    let hint_pill_txt = v.style(ui.Style {
+        color: .Some(p.accent)
+        font: ui.Font { size_pt: 10.5, face: FACE_SEMI }
     })
     let status_txt = v.style(ui.Style {
         color: .Some(p.secondary)
-        font: ui.Font { size_pt: 10.0, face: FACE_SEMI }
+        font: ui.Font { size_pt: 10.5, face: FACE_MED }
     })
 
-    // Detached dropdown results card directly underneath the bar (`h: .Hug`).
-    let panel_style = v.style(ui.Style {
-        bg: .Some(p.bg)
-        radius: 8.0
-        corners: .Rounded
-        border_w: 1.0
-        border: .Some(p.border)
-        pad: ui.Insets.all(5.0)
-        clip_children: true
+    // Quiet section label directly above results (e.g. "Pinned", "Windows", "~/Projects").
+    let sec_wrap = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 2.0, specified: true }
     })
+    let sec_style = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font { size_pt: 10.5, face: FACE_MED }
+    })
+
+    // Clean monochrome elevated pill rows (no left pip bar, no slot-number clutter).
     let row_sel_style = v.style(ui.Style {
         bg: .Some(p.row_sel)
-        radius: 5.0
-        corners: .Rounded
-        pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true }
+        radius: 9.0
+        corners: .Squircle
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
     let row_idle_style = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(p.surface)
-        radius: 5.0
-        corners: .Rounded
-        pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true }
+        radius: 9.0
+        corners: .Squircle
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
-    let pip_sel = v.style(ui.Style { bg: .Some(accent_live), radius: 1.0, corners: .Rounded })
-    let pip_idle = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
 
-    let slot_sel = v.style(ui.Style {
-        color: .Some(accent_live)
-        font: ui.Font { size_pt: 9.5, face: FACE_SEMI, tabular_digits: true }
+    let icon_sel = v.style(ui.Style {
+        color: .Some(p.fg)
+        font: ui.Font { size_pt: 14.5, face: FACE_REG }
     })
-    let slot_idle = v.style(ui.Style {
-        color: .Some(p.faint)
-        font: ui.Font { size_pt: 9.5, face: FACE_REG, tabular_digits: true }
+    let icon_idle = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font { size_pt: 14.5, face: FACE_REG }
+    })
+    let hint_key_box = v.style(ui.Style {
+        bg: .Some(p.bar_bg)
+        radius: 5.0
+        corners: .Squircle
+        border_w: 1.0
+        border: .Some(p.border_hi)
+    })
+    let hint_key_txt = v.style(ui.Style {
+        color: .Some(p.accent)
+        font: ui.Font { size_pt: 11.0, face: FACE_BOLD }
     })
     let title_sel = v.style(ui.Style {
         color: .Some(p.fg)
-        font: ui.Font { size_pt: 11.5, face: FACE_SEMI }
+        font: ui.Font { size_pt: 13.0, face: FACE_MED }
     })
     let title_idle = v.style(ui.Style {
         color: .Some(p.fg)
-        font: ui.Font { size_pt: 11.5, face: FACE_REG }
+        font: ui.Font { size_pt: 13.0, face: FACE_REG }
     })
-    let sub_style = v.style(ui.Style {
+    let sub_sel = v.style(ui.Style {
         color: .Some(p.muted)
-        font: ui.Font { size_pt: 9.5, face: FACE_REG }
+        font: ui.Font { size_pt: 11.0, face: FACE_REG }
     })
-    let kind_sel = v.style(ui.Style {
-        color: .Some(accent_live)
-        font: ui.Font { size_pt: 9.0, face: FACE_SEMI }
-    })
-    let kind_idle = v.style(ui.Style {
+    let sub_idle = v.style(ui.Style {
         color: .Some(p.faint)
-        font: ui.Font { size_pt: 9.0, face: FACE_REG }
+        font: ui.Font { size_pt: 11.0, face: FACE_REG }
+    })
+    let pin_mark = v.style(ui.Style {
+        color: .Some(p.accent)
+        font: ui.Font { size_pt: 10.0, face: FACE_SEMI }
+    })
+    let fav_clip = v.style(ui.Style {
+        radius: 5.0
+        corners: .Squircle
+        clip_children: true
     })
     let clip_box = v.style(ui.Style { clip_children: true })
 
     // On Linux, pkg/ui maps physical Ctrl -> `Mods { cmd: true }` (see shell_linux.c xkb_mods).
     let ctrl = ui.Mods { cmd: true }
+    let ctrl_shift = ui.Mods { cmd: true, shift: true }
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, snap: true, style: root_style }) { v =>
+    v.col("root", ui.Box { w: .Fill, h: .Fill, snap: true, style: root_style }) { v =>
         // ── Keyboard Bindings ──
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Activate { shift: false, ctrl: false })
@@ -353,13 +470,16 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 100u32 }, ctrl, Msg.SetScope { scope: .Apps, toggle: true })      // Ctrl+d -> app
         v.key(ui.KeyIn.Char { ch: 109u32 }, ctrl, Msg.SetScope { scope: .Music, toggle: true })     // Ctrl+m -> mus
         v.key(ui.KeyIn.Char { ch: 59u32 }, ctrl, Msg.SetScope { scope: .Actions, toggle: true })    // Ctrl+; -> act
-        v.key(ui.KeyIn.Char { ch: 118u32 }, ctrl, Msg.SetScope { scope: .Clipboard, toggle: true }) // Ctrl+v -> clp
+        v.key(ui.KeyIn.Char { ch: 118u32 }, ctrl_shift, Msg.SetScope { scope: .Clipboard, toggle: true }) // physical Ctrl+v (remapped past TextField paste) -> clp
         v.key(ui.KeyIn.Char { ch: 112u32 }, ctrl, Msg.SetScope { scope: .Processes, toggle: true }) // Ctrl+p -> prc
         v.key(ui.KeyIn.Char { ch: 115u32 }, ctrl, Msg.SetScope { scope: .Shell, toggle: true })     // Ctrl+s -> cmd
         v.key(ui.KeyIn.Char { ch: 103u32 }, ctrl, Msg.StartBrowseHome)                              // Ctrl+g -> ~/
 
-        // Homerow Hint Mode: Ctrl+i -> tap a s d f j k l ; (Shift for secondary)
+        // Homerow Hint Mode: fast `jk` chord or Ctrl+i -> tap a s d f j k l ; (Shift for secondary)
         v.key(ui.KeyIn.Char { ch: 105u32 }, ctrl, Msg.ToggleHint)
+
+        // Pin / unpin selected item for startup peek (`Ctrl+Shift+p`)
+        v.key(ui.KeyIn.Char { ch: 112u32 }, ctrl_shift, Msg.TogglePin)
 
         // Power Actions
         v.key(ui.KeyIn.Char { ch: 108u32 }, ctrl, Msg.DrillIn)        // Ctrl+l
@@ -368,79 +488,93 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 120u32 }, ctrl, Msg.CloseSelected)  // Ctrl+x (close win/tab/kill proc)
         v.key(ui.KeyIn.Char { ch: 101u32 }, ctrl, Msg.OpenEditor)     // Ctrl+e (nvim)
         v.key(ui.KeyIn.Char { ch: 111u32 }, ctrl, Msg.OpenTerminal)   // Ctrl+o (alacritty)
-        v.key(ui.KeyIn.Char { ch: 99u32 }, ctrl, Msg.CopySelected)    // Ctrl+c (empty sel)
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ctrl, Msg.CopySelected)    // Ctrl+c
         v.key(ui.KeyIn.Char { ch: 114u32 }, ctrl, Msg.ReloadIndex)    // Ctrl+r
 
-        // 1. Minimal Stylized Input Bar (blank in initial state)
-        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, gap: 10.0, snap: true, style: bar_style }) { v =>
-            v.rect("tick", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 16.0 }, snap: true, style: tick_style })
-            if !tag_txt.is_empty() {
-                v.row("scope", ui.Box { w: .Hug, h: .Hug, align: .Center, snap: true, style: scope_chip }) { v =>
-                    v.text("st", tag_txt, scope_txt)
+        // Unified floating squircle card
+        v.col("shell", ui.Box { w: .Fill, h: .Hug, gap: 6.0, snap: true, style: shell_style }) { v =>
+            // 1. Clean Inset Search Input Well
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, snap: true, style: bar_style }) { v =>
+                v.text("ico", "", search_icon)
+                v.field(
+                    "search",
+                    "",
+                    s.query,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: field_style },
+                    set_query_msg,
+                )
+                if s.query.is_empty() && panel_open {
+                    v.on_key(ui.KeyIn.Backspace, ui.Mods {}, Msg.BackspaceEmpty)
+                    v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.DrillIn)
+                    v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.StepUp)
+                }
+                v.on_key(ui.KeyIn.Char { ch: 121u32 }, ctrl, Msg.CopySelected)
+                if s.hint_mode {
+                    v.text("msg", "hint", hint_pill_txt)
+                } else if !s.status_msg.is_empty() {
+                    v.text("msg", s.status_msg, status_txt)
                 }
             }
-            v.field(
-                "search",
-                "",
-                s.query,
-                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: field_style },
-                set_query_msg,
-            )
-            if s.query.is_empty() && panel_open {
-                v.on_key(ui.KeyIn.Backspace, ui.Mods {}, Msg.BackspaceEmpty)
-                v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.DrillIn)
-                v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.StepUp)
-            }
-            v.on_key(ui.KeyIn.Char { ch: 121u32 }, ctrl, Msg.CopySelected)
-            if s.hint_mode {
-                v.text("msg", "hint", status_txt)
-            } else if !s.status_msg.is_empty() {
-                v.text("msg", s.status_msg, status_txt)
-            } else if panel_open {
-                v.text("cnt", "${s.results.len()}", count_txt)
-            }
-        }
 
-        // 2. Results Panel (appears right below the bar only when active, tightly hugging rows)
-        if panel_open {
-            v.col("panel", ui.Box { w: .Fill, h: .Hug, gap: 2.0, snap: true, style: panel_style }) { v =>
-                if s.results.len() == 0u64 {
-                    v.row("empty", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, snap: true }) { v =>
-                        v.text("empty_t", "no matches", sub_style)
+            // 2. Results List (seamlessly inside the same card when active)
+            if panel_open {
+                if !sec_lbl.is_empty() {
+                    v.row("sec", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: sec_wrap }) { v =>
+                        v.text("sec_t", sec_lbl, sec_style)
                     }
-                } else {
-                    let end = s.scroll_off + VISIBLE_ROWS
-                    let stop = if end > s.results.len() { s.results.len() } else { end }
-                    for i in s.scroll_off..stop {
-                        let row_e = s.results[i]
-                        let vis_idx = i - s.scroll_off
-                        let is_sel = i == s.selected
-                        let r_st = if is_sel { row_sel_style } else { row_idle_style }
-                        let p_st = if is_sel { pip_sel } else { pip_idle }
-                        let sl_st = if s.hint_mode || is_sel { slot_sel } else { slot_idle }
-                        let slot_lbl = if s.hint_mode && vis_idx < 8u64 {
-                            HINT_LABELS[vis_idx]
-                        } else {
-                            "${vis_idx + 1u64}"
+                }
+                v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 2.0, snap: true }) { v =>
+                    if s.results.len() == 0u64 {
+                        v.row("empty", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, align: .Center, justify: .Center, snap: true }) { v =>
+                            v.text("empty_t", "No results", sub_idle)
                         }
-                        let t_st = if is_sel { title_sel } else { title_idle }
-                        let k_st = if is_sel { kind_sel } else { kind_idle }
+                    } else {
+                        let end = s.scroll_off + VISIBLE_ROWS
+                        let stop = if end > s.results.len() { s.results.len() } else { end }
+                        for i in s.scroll_off..stop {
+                            let row_e = s.results[i]
+                            let vis_idx = i - s.scroll_off
+                            let is_sel = i == s.selected
+                            let r_st = if is_sel { row_sel_style } else { row_idle_style }
+                            let ic_st = if is_sel { icon_sel } else { icon_idle }
+                            let t_st = if is_sel { title_sel } else { title_idle }
+                            let s_st = if is_sel { sub_sel } else { sub_idle }
 
-                        let clean_title = truncate_text(row_e.title, if show_kind_tag { 38u64 } else { 42u64 })
-                        let clean_sub = truncate_text(row_e.subtitle, 24u64)
+                            let clean_title = truncate_text(row_e.title, 44u64)
+                            let clean_sub = truncate_text(row_e.subtitle, 24u64)
+                            let pinned_row = !showing_pins && is_entry_pinned(s.idx.pins.view_of(), row_e)
 
-                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, snap: true, style: r_st }) { v =>
-                            v.on_click(Msg.ClickRow { index: i })
-                            v.rect("pip", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 14.0 }, snap: true, style: p_st })
-                            v.text("n", slot_lbl, sl_st)
-                            v.row("tw", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: clip_box }) { v =>
-                                v.text("t", clean_title, t_st)
-                            }
-                            if !clean_sub.is_empty() {
-                                v.text("s", clean_sub, sub_style)
-                            }
-                            if show_kind_tag {
-                                v.text("k", kind_badge(row_e.kind), k_st)
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 11.0, snap: true, style: r_st }) { v =>
+                                v.on_click(Msg.ClickRow { index: i })
+                                if s.hint_mode && vis_idx < 8u64 {
+                                    v.row("hk", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, snap: true, style: hint_key_box }) { v =>
+                                        v.text("hkt", HINT_LABELS[vis_idx], hint_key_txt)
+                                    }
+                                } else if lookup_entry_icon_img(s, row_e) is .Some(img_id) {
+                                    let is_fav = row_e.kind is .Tab || row_e.kind is .Bookmark || row_e.kind is .Web
+                                    if is_fav {
+                                        v.row("ic", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, snap: true, style: fav_clip }) { v =>
+                                            v.image("ici", ui.Size { w: 18.0, h: 18.0 }, img_id)
+                                        }
+                                    } else {
+                                        v.row("ic", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, snap: true }) { v =>
+                                            v.image("ici", ui.Size { w: 20.0, h: 20.0 }, img_id)
+                                        }
+                                    }
+                                } else {
+                                    v.row("ic", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, snap: true }) { v =>
+                                        v.text("ict", entry_icon(row_e), ic_st)
+                                    }
+                                }
+                                v.row("tw", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: clip_box }) { v =>
+                                    v.text("t", clean_title, t_st)
+                                }
+                                if pinned_row {
+                                    v.text("pm", "★", pin_mark)
+                                }
+                                if !clean_sub.is_empty() {
+                                    v.text("s", clean_sub, s_st)
+                                }
                             }
                         }
                     }
@@ -448,21 +582,7 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // 3. Inline GPU Image Preview Popout Card (only when a clipboard image row is selected)
-        if panel_open && !s.preview_img.is_none() {
-            v.row("img_prev", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0, snap: true, style: panel_style }) { v =>
-                v.image("clip_img", ui.Size { w: 240.0, h: 140.0 }, s.preview_img)
-                v.col("prev_meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0, snap: true }) { v =>
-                    if s.selected < s.results.len() {
-                        v.text("pm_t", truncate_text(s.results[s.selected].title, 28u64), title_sel)
-                    }
-                    v.text("pm_h1", "Enter: copy image", sub_style)
-                    v.text("pm_h2", "Shift+Enter: open in imv", sub_style)
-                }
-            }
-        }
-
-        // Invisible bottom click-outside backdrop so clicking under the bar/panel dismisses cleanly.
+        // Invisible bottom click-outside backdrop so clicking under the card dismisses cleanly.
         v.row("backdrop", ui.Box { w: .Fill, h: .Fill, snap: true }) { v =>
             v.on_click(Msg.Quit)
         }
@@ -478,21 +598,21 @@ priv fn dismiss_or_quit(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv fn sync_default_hint(mut s: AppState) {
-    s.hint_mode = s.query.is_empty() && is_panel_open(s) && s.results.len() > 0u64
-}
-
-priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: bool, ctrl: bool) needs { std.sys.Fs, std.sys.Process } {
+priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: bool, ctrl: bool) needs { std.sys.Fs } {
     if !is_panel_open(s) || index >= s.results.len() { return }
     let e = s.results[index]
+    s.last_j_ns = 0u64
     if e.kind is .Dir && !shift && !ctrl {
         s.browse_dir = e.value.clone()
         s.query = ""
         s.status_msg = ""
+        s.hint_mode = false
         recompute(mut s)
-        sync_default_hint(mut s)
         cmds.focus(search_field_id())
     } else {
+        // Keep the live-previewed window/tab when committing an activation.
+        s.did_preview_win = false
+        s.did_preview_tab = false
         s.should_exec = .Some(e.clone())
         s.exec_query = s.query.clone()
         s.exec_shift = shift
@@ -508,21 +628,78 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             cmds.focus(search_field_id())
         }
         .ToggleHint => {
+            s.last_j_ns = 0u64
             if is_panel_open(s) && s.results.len() > 0u64 {
                 s.hint_mode = !s.hint_mode
             } else {
                 s.hint_mode = false
             }
         }
+        .TogglePin => {
+            s.last_j_ns = 0u64
+            if is_panel_open(s) && s.selected < s.results.len() {
+                let e = s.results[s.selected]
+                match toggle_pin(mut s.idx.pins, e) {
+                    .Some(true) => {
+                        save_pins(s.idx.home, s.idx.pins.view_of())
+                        s.status_msg = "pinned"
+                    }
+                    .Some(false) => {
+                        save_pins(s.idx.home, s.idx.pins.view_of())
+                        s.status_msg = "unpinned"
+                        if (s.scope is .Unified) && s.query.is_empty() && s.browse_dir.is_empty() {
+                            let prev_sel = s.selected
+                            recompute(mut s)
+                            if s.results.len() > 0u64 {
+                                s.selected = if prev_sel < s.results.len() { prev_sel } else { s.results.len() - 1u64 }
+                                clamp_scroll(mut s)
+                            } else {
+                                s.hint_mode = false
+                            }
+                        }
+                    }
+                    .None => {
+                        s.status_msg = "can't pin"
+                    }
+                }
+            }
+        }
         .QueryChanged { value } => {
             if s.hint_mode {
                 s.hint_mode = false
-                if find_inserted_byte(s.query, value) is .Some(b) {
+                s.last_j_ns = 0u64
+                if find_inserted_at(s.query, value) is .Some((_, b)) {
                     if parse_hint_byte(b) is .Some((slot, is_shift)) {
                         activate_at(mut s, mut cmds, s.scroll_off + slot, is_shift, false)
                     }
                 }
                 return move cmds
+            }
+            let ins = find_inserted_at(s.query, value)
+            if ins is .Some((pos, b)) && b == 107u8 && s.last_j_ns > 0u64
+                && pos == s.last_j_pos + 1u64 && s.last_j_pos < s.query.len()
+                && s.query.byte(s.last_j_pos) == 106u8 {
+                let now = std.perf.now_ns()
+                if now >= s.last_j_ns && (now - s.last_j_ns) <= JK_CHORD_NS {
+                    let stripped = "${s.query[0..s.last_j_pos]}${s.query[(s.last_j_pos + 1u64)..s.query.len()]}"
+                    s.last_j_ns = 0u64
+                    s.query = stripped
+                    s.status_msg = ""
+                    if s.query.is_empty() && (s.scope is .Unified) && s.browse_dir.is_empty() {
+                        s.peek_open = true
+                    }
+                    recompute(mut s)
+                    if is_panel_open(s) && s.results.len() > 0u64 {
+                        s.hint_mode = true
+                    }
+                    return move cmds
+                }
+            }
+            if ins is .Some((pos, b)) && b == 106u8 {
+                s.last_j_ns = std.perf.now_ns()
+                s.last_j_pos = pos
+            } else {
+                s.last_j_ns = 0u64
             }
             s.query = value.clone()
             s.status_msg = ""
@@ -532,11 +709,11 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             recompute(mut s)
         }
         .Move { delta, wrap } => {
+            s.last_j_ns = 0u64
             if !is_panel_open(s) {
                 if delta > 0i64 {
                     s.peek_open = true
                     recompute(mut s)
-                    sync_default_hint(mut s)
                 }
                 return move cmds
             }
@@ -555,6 +732,8 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             }
         }
         .SetScope { scope, toggle } => {
+            s.last_j_ns = 0u64
+            s.hint_mode = false
             s.browse_dir = ""
             s.status_msg = ""
             if toggle && s.scope == scope {
@@ -565,50 +744,53 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 if scope is .Unified { s.peek_open = false }
             }
             recompute(mut s)
-            sync_default_hint(mut s)
             cmds.focus(search_field_id())
         }
         .CycleScope { reverse } => {
+            s.last_j_ns = 0u64
+            s.hint_mode = false
             s.browse_dir = ""
             s.status_msg = ""
             s.scope = cycle_scope(s.scope, reverse)
             if s.scope is .Unified { s.peek_open = false }
             recompute(mut s)
-            sync_default_hint(mut s)
             cmds.focus(search_field_id())
         }
         .StartBrowseHome => {
+            s.last_j_ns = 0u64
+            s.hint_mode = false
             if !s.idx.home.is_empty() {
                 s.browse_dir = s.idx.home.clone()
                 s.scope = .Files
                 s.query = ""
                 s.status_msg = ""
                 recompute(mut s)
-                sync_default_hint(mut s)
                 cmds.focus(search_field_id())
             }
         }
         .DrillIn => {
+            s.last_j_ns = 0u64
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
                 if e.kind is .Dir {
                     s.browse_dir = e.value.clone()
                     s.query = ""
                     s.status_msg = ""
+                    s.hint_mode = false
                     recompute(mut s)
-                    sync_default_hint(mut s)
                     cmds.focus(search_field_id())
                 } else if e.kind is .File {
                     s.browse_dir = parent_of(e.value)
                     s.query = ""
                     s.status_msg = ""
+                    s.hint_mode = false
                     recompute(mut s)
-                    sync_default_hint(mut s)
                     cmds.focus(search_field_id())
                 }
             }
         }
         .StepUp => {
+            s.last_j_ns = 0u64
             if !s.browse_dir.is_empty() {
                 if s.browse_dir == "/" {
                     s.browse_dir = ""
@@ -617,12 +799,14 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
                 s.query = ""
                 s.status_msg = ""
+                s.hint_mode = false
                 recompute(mut s)
-                sync_default_hint(mut s)
                 cmds.focus(search_field_id())
             }
         }
         .BackspaceEmpty => {
+            s.last_j_ns = 0u64
+            s.hint_mode = false
             if !s.browse_dir.is_empty() {
                 if s.browse_dir == "/" || s.browse_dir == s.idx.home {
                     s.browse_dir = ""
@@ -630,20 +814,19 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     s.browse_dir = parent_of(s.browse_dir)
                 }
                 recompute(mut s)
-                sync_default_hint(mut s)
                 cmds.focus(search_field_id())
             } else if !(s.scope is .Unified) {
                 s.scope = .Unified
                 s.peek_open = false
                 recompute(mut s)
-                sync_default_hint(mut s)
                 cmds.focus(search_field_id())
             } else if s.peek_open {
                 s.peek_open = false
-                s.hint_mode = false
             }
         }
         .ClearQuery => {
+            s.last_j_ns = 0u64
+            s.hint_mode = false
             if !s.query.is_empty() {
                 s.query = ""
                 if (s.scope is .Unified) && s.browse_dir.is_empty() {
@@ -657,14 +840,16 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             }
             s.status_msg = ""
             recompute(mut s)
-            sync_default_hint(mut s)
             cmds.focus(search_field_id())
         }
         .CloseSelected => {
+            s.last_j_ns = 0u64
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
                 if e.kind is .Tab {
                     close_helium_tab(s.idx.cdp_port, e.value)
+                    if s.orig_tab_id == e.value { s.orig_tab_id = "" }
+                    if s.last_preview_tab == e.value { s.last_preview_tab = "" }
                     let keep: Vec<Entry> = []
                     for t in s.idx.tabs {
                         if t.value != e.value { keep.push(t.clone()) }
@@ -674,6 +859,8 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     recompute(mut s)
                 } else if e.kind is .Window {
                     close_hypr_window(e.value)
+                    if s.orig_hypr.win_addr == e.value { s.orig_hypr.win_addr = "" }
+                    if s.last_preview_win == e.value { s.last_preview_win = "" }
                     let keep: Vec<Entry> = []
                     for w in s.idx.windows {
                         if w.value != e.value { keep.push(w.clone()) }
@@ -728,12 +915,25 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             }
         }
         .ReloadIndex => {
+            s.last_j_ns = 0u64
             s.pal = load_palette(s.idx.home)
-            s.idx.apps = scan_apps(s.idx.home)
-            s.idx.files = scan_files(s.idx.home, 7u64, 25000u64)
+            let (apps, class_icons) = scan_apps_with_icons(s.idx.home)
+            s.idx.apps = move apps
+            s.idx.class_icons = move class_icons
+            s.icon_failed = Set.new()
+            s.idx.files = []
+            s.idx.file_arena = std.bytes.Bytes.new()
+            let (file_arena, files) = scan_files(s.idx.home, 7u64, 25000u64)
+            s.idx.file_arena = move file_arena
+            s.idx.files = move files
             s.idx.bookmarks = scan_bookmarks(s.idx.home)
-            s.idx.windows = fetch_hypr_windows()
+            let (wins, origin) = fetch_hypr_windows_with_origin()
+            s.idx.windows = move wins
+            if !s.did_preview_win { s.orig_hypr = origin }
             let (tabs, port, avail) = fetch_helium_tabs(s.idx.home)
+            if !s.did_preview_tab {
+                s.orig_tab_id = if tabs.len() > 0u64 { tabs[0].value.clone() } else { "" }
+            }
             s.idx.tabs = move tabs
             s.idx.cdp_port = port
             s.idx.cdp_available = avail
@@ -742,6 +942,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.idx.clipboard = scan_clipboard(s.idx.home)
             s.idx.processes = scan_processes()
             s.idx.user_bangs = scan_user_bangs(s.idx.home)
+            s.idx.pins = load_pins(s.idx.home)
             s.path_dir_cached = ""
             s.last_full_scan_ns = std.perf.now_ns()
             s.status_msg = "reloaded"
@@ -754,6 +955,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             activate_at(mut s, mut cmds, s.selected, shift, ctrl)
         }
         .Quit => {
+            s.last_j_ns = 0u64
             if s.hint_mode {
                 s.hint_mode = false
             } else {
@@ -764,45 +966,89 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
     move cmds
 }
 
-priv fn sync_image_preview(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
-    let want = if s.visible && is_panel_open(s) && s.selected < s.results.len() {
-        let sel = s.results[s.selected]
-        if sel.kind is .Clipboard && sel.value.starts_with("img:") {
-            sel.extra.clone()
-        } else {
-            ""
+priv fn revert_live_preview(mut s: AppState) needs { std.sys.Process, std.sys.Net } {
+    if s.did_preview_tab && !s.orig_tab_id.is_empty() {
+        let _ = cdp_activate_tab(s.idx.cdp_port, s.orig_tab_id)
+    }
+    if s.did_preview_win {
+        restore_hypr_origin(s.orig_hypr)
+    }
+    s.did_preview_win = false
+    s.did_preview_tab = false
+    s.last_preview_win = ""
+    s.last_preview_tab = ""
+}
+
+priv fn count_helium_windows(windows: [Entry]) -> u64 {
+    let c: u64 = 0u64
+    for w in windows {
+        let cls = std.text.ascii_lower_str(w.extra)
+        if cls == "helium" || cls == "net.imput.helium" || cls.contains("helium") {
+            c += 1u64
         }
-    } else {
-        ""
     }
-    if want == s.preview_path { return }
-    if !s.preview_img.is_none() {
-        sh.release_image(s.preview_img)
-        s.preview_img = ui.ImageId.none()
+    c
+}
+
+priv fn sync_live_preview(mut s: AppState) needs { std.sys.Process, std.sys.Net } {
+    if !s.visible || s.hide_requested || s.quit_requested { return }
+    let (eff_mode, _) = resolve_mode(s.scope, s.query)
+    let in_live_scope = is_panel_open(s) && (eff_mode is .Windows || eff_mode is .Tabs)
+    if !in_live_scope {
+        if s.did_preview_win || s.did_preview_tab {
+            revert_live_preview(mut s)
+        }
+        return
     }
-    s.preview_path = want.clone()
-    if !want.is_empty() {
-        if decode_image_preview_rgba(want, PREV_W, PREV_H) is .Some(rgba) {
-            s.preview_img = sh.upload_image(rgba.view_of(), PREV_W, PREV_H)
+    // Wait out the brief `jk` chord window right after typing `j` so entering hint mode
+    // in Window/Tab scope doesn't flash to an unintended match.
+    if s.last_j_ns > 0u64 {
+        let now = std.perf.now_ns()
+        if now >= s.last_j_ns && (now - s.last_j_ns) <= JK_CHORD_NS {
+            return
+        }
+        s.last_j_ns = 0u64
+    }
+    if s.selected >= s.results.len() { return }
+    let sel = s.results[s.selected]
+    if sel.kind is .Window {
+        if sel.value != s.last_preview_win {
+            focus_hypr_window(sel.value)
+            s.last_preview_win = sel.value.clone()
+            s.did_preview_win = true
+        }
+    } else if sel.kind is .Tab {
+        if sel.value != s.last_preview_tab {
+            let _ = cdp_activate_tab(s.idx.cdp_port, sel.value)
+            let need_focus_helium = !s.did_preview_tab || !s.last_preview_win.is_empty() || count_helium_windows(s.idx.windows.view_of()) > 1u64
+            if need_focus_helium {
+                focus_helium_window(s.idx.windows.view_of(), sel.title)
+            }
+            s.last_preview_tab = sel.value.clone()
+            s.last_preview_win = ""
+            s.did_preview_tab = true
+            s.did_preview_win = true
         }
     }
 }
 
-priv fn flush_pending_calc(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if s.calc_pending_expr.is_empty() || s.calc_change_ns == 0u64 { return false }
-    let now = std.perf.now_ns()
-    if now <= s.calc_change_ns || (now - s.calc_change_ns) < CALC_DEBOUNCE_NS {
-        return false
+// Swaps physical `Ctrl+v` <-> `Ctrl+Shift+v` before `pkg/ui`'s TextField sees the event:
+//   - Physical `Ctrl+v` becomes `Ctrl+Shift+v` (bypassing TextField paste -> opens Clipboard scope)
+//   - Physical `Ctrl+Shift+v` becomes `Ctrl+v` (triggering native TextField paste at the caret)
+priv fn remap_paste_chord(ev: ui.engine.HostEvent) -> ui.engine.HostEvent {
+    if ev.kind == ui.engine.EV_KEY && ev.a == 118i32 {
+        let base_mods = ev.mods & 15u32
+        if base_mods == 1u32 || base_mods == 3u32 {
+            return ui.engine.HostEvent {
+                kind: ev.kind
+                mods: ev.mods ^ 2u32
+                a: ev.a
+                b: ev.b
+                t_ns: ev.t_ns
+            }
+        }
     }
-    let expr = s.calc_pending_expr.clone()
-    s.calc_pending_expr = ""
-    s.calc_change_ns = 0u64
-    s.calc_expr_cached = expr.clone()
-    s.calc_ans_cached = eval_calc(expr)
-    s.results = rank_scoped(mut s.matcher, s.idx, s.scope, s.query, [], s.calc_ans_cached, s.now_sec, 40u64)
-    s.selected = 0u64
-    s.scroll_off = 0u64
-    true
+    ev
 }
 
 priv fn step_and_present(mut sh: ui.Window, mut scene: ui.Scene<Msg>, state: AppState) needs { ui.WindowHost } {
@@ -841,8 +1087,21 @@ priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     let home = std.sys.Env.var("HOME") ?? ""
     let pal = load_palette(home)
     let idx = build_index()
+    let (wins, orig_hypr) = fetch_hypr_windows_with_origin()
+    idx.windows = move wins
+    let orig_tab_id = if idx.tabs.len() > 0u64 { idx.tabs[0].value.clone() } else { "" }
     let matcher = fuzzy.Matcher.new(.Smart)
-    let state = AppState { pal, idx, matcher, now_sec: now_epoch_sec(), daemon_mode: false, visible: true }
+    let state = AppState {
+        pal
+        idx
+        matcher
+        orig_hypr
+        orig_tab_id
+        icon_theme_light: pal.light
+        now_sec: now_epoch_sec()
+        daemon_mode: false
+        visible: true
+    }
     recompute(mut state)
 
     let sh = ui.Window.open_layer(
@@ -860,6 +1119,7 @@ priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     if !sh.is_open() { return 2u8 }
     register_fonts(mut sh)
 
+    let pop = make_image_popout(pal)
     let scene: ui.Scene<Msg> = ui.Scene.new(PANEL_W, PANEL_H)
     focus_search_and_present(mut sh, mut scene, mut state)
 
@@ -875,25 +1135,26 @@ priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
         }
         let alive = true
         for i in 0..n {
-            let ev = ev_buf.get(i)
+            let ev = remap_paste_chord(ev_buf.get(i))
             if !sh.route_event_with(ev, mut scene, mut state, draw_launcher, on_msg) {
                 alive = false
                 break
             }
         }
         if !alive || state.quit_requested || scene.quit { break }
-        let _ = flush_pending_calc(mut state)
-        sync_image_preview(mut state, mut sh)
+        sync_live_preview(mut state)
+        sync_visible_icons(mut state, mut sh, mut scene)
+        sync_image_popout(mut pop, state, sh)
         step_and_present(mut sh, mut scene, state)
     }
 
-    if !state.preview_img.is_none() {
-        sh.release_image(state.preview_img)
-        state.preview_img = ui.ImageId.none()
-    }
+    release_icon_cache(mut state, mut sh)
+    close_popout(mut pop)
     sh.close()
     if state.should_exec is .Some(chosen) {
         execute_chosen(mut state, chosen, state.exec_query, state.exec_shift, state.exec_ctrl)
+    } else if state.did_preview_win || state.did_preview_tab {
+        revert_live_preview(mut state)
     }
     0u8
 }
@@ -906,51 +1167,76 @@ priv fn refresh_live_state(mut state: AppState, mut sh: ui.Window) needs { std.s
         let _ = sh.set_theme(if pal.light { .Light } else { .Dark })
     }
     state.pal = pal
-    state.idx.windows = fetch_hypr_windows()
+    let (wins, orig_hypr) = fetch_hypr_windows_with_origin()
+    state.idx.windows = move wins
+    state.orig_hypr = orig_hypr
     let (tabs, port, avail) = fetch_helium_tabs(state.idx.home)
+    state.orig_tab_id = if tabs.len() > 0u64 { tabs[0].value.clone() } else { "" }
     state.idx.tabs = move tabs
     state.idx.cdp_port = port
     state.idx.cdp_available = avail
     state.idx.clipboard = scan_clipboard(state.idx.home)
     state.idx.processes = scan_processes()
+    state.idx.pins = load_pins(state.idx.home)
 }
 
 priv fn refresh_static_index(mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
-    state.idx.apps = scan_apps(state.idx.home)
-    state.idx.files = scan_files(state.idx.home, 7u64, 25000u64)
+    let (apps, class_icons) = scan_apps_with_icons(state.idx.home)
+    state.idx.apps = move apps
+    state.idx.class_icons = move class_icons
+    state.icon_failed = Set.new()
+    state.idx.files = []
+    state.idx.file_arena = std.bytes.Bytes.new()
+    let (file_arena, files) = scan_files(state.idx.home, 7u64, 25000u64)
+    state.idx.file_arena = move file_arena
+    state.idx.files = move files
     state.idx.bookmarks = scan_bookmarks(state.idx.home)
     state.idx.music = scan_music()
     state.idx.actions = build_shell_actions(state.idx.home)
     state.idx.user_bangs = scan_user_bangs(state.idx.home)
+    state.idx.pins = load_pins(state.idx.home)
     state.last_full_scan_ns = std.perf.now_ns()
 }
 
 priv fn refresh_one_static_source(mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
     match state.bg_scan_stage {
-        0u8 => state.idx.apps = scan_apps(state.idx.home)
-        1u8 => state.idx.files = scan_files(state.idx.home, 7u64, 25000u64)
+        0u8 => {
+            let (apps, class_icons) = scan_apps_with_icons(state.idx.home)
+            state.idx.apps = move apps
+            state.idx.class_icons = move class_icons
+            state.icon_failed = Set.new()
+        }
+        1u8 => {
+            state.idx.files = []
+            state.idx.file_arena = std.bytes.Bytes.new()
+            let (file_arena, files) = scan_files(state.idx.home, 7u64, 25000u64)
+            state.idx.file_arena = move file_arena
+            state.idx.files = move files
+        }
         2u8 => state.idx.bookmarks = scan_bookmarks(state.idx.home)
         3u8 => state.idx.music = scan_music()
         _ => {
             state.idx.actions = build_shell_actions(state.idx.home)
             state.idx.user_bangs = scan_user_bangs(state.idx.home)
+            state.idx.pins = load_pins(state.idx.home)
             state.last_full_scan_ns = std.perf.now_ns()
         }
     }
     state.bg_scan_stage = if state.bg_scan_stage >= 4u8 { 0u8 } else { state.bg_scan_stage + 1u8 }
 }
 
-priv fn show_daemon_panel(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
+priv fn show_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, mut scene: ui.Scene<Msg>, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
     state.now_sec = now_epoch_sec()
     state.scope = .Unified
     state.query = ""
     state.hint_mode = false
+    state.last_j_ns = 0u64
     state.browse_dir = ""
     state.path_dir_cached = ""
-    state.calc_expr_cached = ""
-    state.calc_ans_cached = ""
-    state.calc_pending_expr = ""
-    state.calc_change_ns = 0u64
+    state.did_preview_win = false
+    state.did_preview_tab = false
+    state.last_preview_win = ""
+    state.last_preview_tab = ""
     state.peek_open = false
     state.status_msg = ""
     state.should_exec = .None
@@ -965,18 +1251,16 @@ priv fn show_daemon_panel(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut state
     focus_search_and_present(mut sh, mut scene, mut state)
     refresh_live_state(mut state, mut sh)
     recompute(mut state)
-    sync_image_preview(mut state, mut sh)
+    sync_image_popout(mut pop, state, sh)
     step_and_present(mut sh, mut scene, state)
 }
 
-priv fn hide_daemon_panel(mut sh: ui.Window, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
+priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
     state.hide_requested = false
     state.hint_mode = false
-    if !state.preview_img.is_none() {
-        sh.release_image(state.preview_img)
-        state.preview_img = ui.ImageId.none()
-        state.preview_path = ""
-    }
+    state.last_j_ns = 0u64
+    // Close the side popout's secondary Vulkan surface while idle to keep resident RAM lean.
+    close_popout(mut pop)
     if state.visible {
         state.visible = false
         sh.set_visible(false)
@@ -990,6 +1274,8 @@ priv fn hide_daemon_panel(mut sh: ui.Window, mut state: AppState) needs { std.sy
     state.exec_ctrl = false
     if chosen_opt is .Some(chosen) {
         execute_chosen(mut state, chosen, raw_q, shift, ctrl)
+    } else if state.did_preview_win || state.did_preview_tab {
+        revert_live_preview(mut state)
     }
 }
 
@@ -1012,6 +1298,7 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
         pal
         idx
         matcher
+        icon_theme_light: pal.light
         now_sec: now_epoch_sec()
         daemon_mode: true
         visible: false
@@ -1034,6 +1321,7 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
     if !sh.is_open() { return 2u8 }
     register_fonts(mut sh)
 
+    let pop = make_image_popout(pal)
     let scene: ui.Scene<Msg> = ui.Scene.new(PANEL_W, PANEL_H)
     let _ = scene.step_host_with(state, mut sh, draw_launcher)
 
@@ -1051,12 +1339,13 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
         }
         let ipc_fired = false
         for i in 0..n {
-            let ev = ev_buf.get(i)
-            if ev.kind == EV_IPC {
+            let raw_ev = ev_buf.get(i)
+            if raw_ev.kind == EV_IPC {
                 ipc_fired = true
                 continue
             }
             if state.visible {
+                let ev = remap_paste_chord(raw_ev)
                 if !sh.route_event_with(ev, mut scene, mut state, draw_launcher, on_msg) {
                     state.hide_requested = true
                     break
@@ -1071,12 +1360,12 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
                         if state.visible {
                             state.hide_requested = true
                         } else {
-                            show_daemon_panel(mut sh, mut scene, mut state)
+                            show_daemon_panel(mut sh, mut pop, mut scene, mut state)
                         }
                     }
                     .Show => {
                         if !state.visible {
-                            show_daemon_panel(mut sh, mut scene, mut state)
+                            show_daemon_panel(mut sh, mut pop, mut scene, mut state)
                         }
                     }
                     .Hide => {
@@ -1102,13 +1391,14 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
         if state.quit_requested { break }
 
         if state.hide_requested {
-            hide_daemon_panel(mut sh, mut state)
+            hide_daemon_panel(mut sh, mut pop, mut state)
             continue
         }
 
         if state.visible {
-            let _ = flush_pending_calc(mut state)
-            sync_image_preview(mut state, mut sh)
+            sync_live_preview(mut state)
+            sync_visible_icons(mut state, mut sh, mut scene)
+            sync_image_popout(mut pop, state, sh)
             step_and_present(mut sh, mut scene, state)
         } else {
             let now = std.perf.now_ns()
@@ -1118,10 +1408,11 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
         }
     }
 
-    if !state.preview_img.is_none() {
-        sh.release_image(state.preview_img)
-        state.preview_img = ui.ImageId.none()
+    if state.visible && (state.did_preview_win || state.did_preview_tab) {
+        revert_live_preview(mut state)
     }
+    release_icon_cache(mut state, mut sh)
+    close_popout(mut pop)
 
     if fd_wake_opt is .Some(fw) {
         let mut_fw = fw
@@ -1139,7 +1430,7 @@ priv fn run_bench() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.
     let t0 = std.perf.now_ns()
     let apps = scan_apps(home)
     let t1 = std.perf.now_ns()
-    let files = scan_files(home, 7u64, 25000u64)
+    let (file_arena, files) = scan_files(home, 7u64, 25000u64)
     let t2 = std.perf.now_ns()
     let bookmarks = scan_bookmarks(home)
     let windows = fetch_hypr_windows()
@@ -1158,6 +1449,7 @@ priv fn run_bench() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.
         windows
         tabs
         bookmarks
+        file_arena
         files
         music
         actions
@@ -1236,13 +1528,18 @@ pub fn main() -> u8 {
     }
 }
 
-test "hint mode parses homerow primary and shift secondary keys" {
+test "hint mode parses homerow primary and shift secondary keys and jk insertion" {
     assert parse_hint_byte(97u8) is .Some((0u64, false))
     assert parse_hint_byte(59u8) is .Some((7u64, false))
     assert parse_hint_byte(65u8) is .Some((0u64, true))
     assert parse_hint_byte(58u8) is .Some((7u64, true))
     assert parse_hint_byte(122u8) is .None
-    assert find_inserted_byte("foo", "fooa") is .Some(97u8)
-    assert find_inserted_byte("foo", "faoo") is .Some(97u8)
-    assert find_inserted_byte("foo", "fo") is .None
+    assert find_inserted_at("foo", "fooa") is .Some((3u64, 97u8))
+    assert find_inserted_at("foo", "faoo") is .Some((1u64, 97u8))
+    assert find_inserted_at("foo", "fo") is .None
+    assert find_inserted_at("foo", "barx") is .None
+    let cv = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118i32, b: 0i32, t_ns: 0u64 }
+    let csv = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 3u32, a: 118i32, b: 0i32, t_ns: 0u64 }
+    assert remap_paste_chord(cv).mods == 3u32
+    assert remap_paste_chord(csv).mods == 1u32
 }
