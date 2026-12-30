@@ -12,6 +12,7 @@ pub struct FrecRec {
 
 pub struct Frecency {
     pub items: Map<str, FrecRec> = Map.new()
+    pub query_picks: Map<str, str> = Map.new()
 }
 
 pub fn frecency_key(e: Entry) -> str {
@@ -24,6 +25,8 @@ pub fn frecency_key(e: Entry) -> str {
         .Music => "mus:${e.value}"
         .Action => if e.value.starts_with("internal:") { "" } else { "act:${e.title}" }
         .Tab => if !e.extra.is_empty() { "tab:${e.extra}" } else { "" }
+        .Clipboard => ""
+        .Process => ""
         .Window => ""
         .Shell => ""
         .Ophelia => ""
@@ -54,6 +57,20 @@ pub fn frecency_record(mut frec: Frecency, e: Entry, now_sec: i64) {
     frec.items.insert(key, FrecRec { count: prev.count + 1u64, last: now_sec })
 }
 
+pub fn frecency_record_query(mut frec: Frecency, raw_query: str, e: Entry) {
+    let q = std.text.ascii_lower_str(raw_query.trim())
+    if q.is_empty() || q.len() > 48u64 { return }
+    let key = frecency_key(e)
+    if key.is_empty() { return }
+    frec.query_picks.insert(q, key)
+}
+
+pub fn query_pick_key(frec: Frecency, norm_query: str) -> str {
+    if norm_query.is_empty() { return "" }
+    let hit = frec.query_picks.get(norm_query) catch { NotFound {} => return "" }
+    hit.clone()
+}
+
 priv fn json_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
     for i in 0..s.len() {
@@ -78,47 +95,91 @@ priv fn json_escape(s: str) -> str {
 }
 
 pub fn serialize_frecency(frec: Frecency) -> str {
-    // Keep at most 240 most recently used entries so state file stays compact (<15 KB).
+    // Keep at most 240 most recently used entries + 120 per-query picks (<20 KB).
     let rows: Vec<(str, FrecRec)> = []
     frec.items.for_each { k, v => rows.push((k.clone(), v)) }
     rows.sort_by { a, b => b.1.last.cmp(a.1.last) }
     let cap = if rows.len() > 240u64 { 240u64 } else { rows.len() }
 
-    let out = std.bytes.Bytes.with_capacity(cap * 56u64 + 16u64)
-    out.push_str("[\n")
+    let picks: Vec<(str, str)> = []
+    frec.query_picks.for_each { q, k => picks.push((q.clone(), k.clone())) }
+    let pcap = if picks.len() > 120u64 { 120u64 } else { picks.len() }
+
+    let out = std.bytes.Bytes.with_capacity(cap * 56u64 + pcap * 48u64 + 48u64)
+    out.push_str("{\n  \"items\": [\n")
     for i in 0..cap {
         let (k, r) = rows[i]
         let ek = json_escape(k)
-        out.push_str("  {\"k\": \"${ek}\", \"c\": ${r.count}, \"t\": ${r.last}}")
+        out.push_str("    {\"k\": \"${ek}\", \"c\": ${r.count}, \"t\": ${r.last}}")
         if i + 1u64 < cap {
             out.push_str(",\n")
         } else {
             out.push_str("\n")
         }
     }
-    out.push_str("]\n")
-    out.to_str() catch { std.Malformed { .. } => "[]\n" }
+    out.push_str("  ],\n  \"picks\": [\n")
+    for i in 0..pcap {
+        let (q, k) = picks[i]
+        let eq = json_escape(q)
+        let ek = json_escape(k)
+        out.push_str("    {\"q\": \"${eq}\", \"k\": \"${ek}\"}")
+        if i + 1u64 < pcap {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    out.push_str("  ]\n}\n")
+    out.to_str() catch { std.Malformed { .. } => "{\"items\":[],\"picks\":[]}\n" }
 }
 
 pub fn parse_frecency_json(json_text: str) -> Frecency {
     let items: Map<str, FrecRec> = Map.new()
-    if json_text.trim().is_empty() {
-        return Frecency { items }
+    let query_picks: Map<str, str> = Map.new()
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() {
+        return Frecency { items, query_picks }
     }
-    let bytes = std.bytes.of_str(json_text)
+    let bytes = std.bytes.of_str(trimmed)
     let cur = std.json.Cursor.new(bytes.view_of())
     try {
-        loop {
-            let .Some(item) = cur.next_elem()? else { break }
-            let k = item.str_or("k", "")?
-            let c = item.u64_or("c", 0u64)?
-            let t = item.i64_or("t", 0i64)?
-            if c > 0u64 && !k.is_empty() {
-                items.insert(move k, FrecRec { count: c, last: t })
+        if trimmed.starts_with("[") {
+            loop {
+                let .Some(item) = cur.next_elem()? else { break }
+                let k = item.str_or("k", "")?
+                let c = item.u64_or("c", 0u64)?
+                let t = item.i64_or("t", 0i64)?
+                if c > 0u64 && !k.is_empty() {
+                    items.insert(move k, FrecRec { count: c, last: t })
+                }
+            }
+        } else {
+            if cur.opt_field("items")? is .Some(arr) {
+                let acur = arr
+                loop {
+                    let .Some(item) = acur.next_elem()? else { break }
+                    let k = item.str_or("k", "")?
+                    let c = item.u64_or("c", 0u64)?
+                    let t = item.i64_or("t", 0i64)?
+                    if c > 0u64 && !k.is_empty() {
+                        items.insert(move k, FrecRec { count: c, last: t })
+                    }
+                }
+            }
+            if cur.opt_field("picks")? is .Some(parr) {
+                let pcur = parr
+                loop {
+                    let .Some(item) = pcur.next_elem()? else { break }
+                    let q = item.str_or("q", "")?
+                    let k = item.str_or("k", "")?
+                    if !q.is_empty() && !k.is_empty() {
+                        query_picks.insert(move q, move k)
+                    }
+                }
             }
         }
     } catch { std.json.Bad { .. } => () }
-    Frecency { items }
+    Frecency { items, query_picks }
 }
 
 priv fn frecency_dir(home: str) -> str {
@@ -159,19 +220,22 @@ pub fn save_frecency(home: str, frec: Frecency) needs { std.sys.Fs } {
 
 pub fn clear_frecency(home: str, mut frec: Frecency) needs { std.sys.Fs } {
     frec.items = Map.new()
+    frec.query_picks = Map.new()
     if !home.is_empty() {
         let _ = try { std.sys.Fs.remove(frecency_path(home))? } catch { std.sys.IoError { .. } => () }
     }
 }
 
-test "frecency serializes, parses, and decays scores accurately" {
+test "frecency serializes, parses, learns query picks, and decays scores accurately" {
     let f = Frecency {}
-    let app = make_entry(.App, "Ghostty", "Terminal", "ghostty", "ghostty.desktop", "Ghostty", false, 0u64, false)
+    let app = make_entry(.App, "Alacritty", "Terminal", "alacritty", "alacritty.desktop", "Alacritty", false, 0u64, false)
     frecency_record(mut f, app, 1700000000i64)
     frecency_record(mut f, app, 1700000100i64)
+    frecency_record_query(mut f, "term", app)
     let raw = serialize_frecency(f)
     let loaded = parse_frecency_json(raw)
     let b_fresh = frecency_bonus(loaded, app, 1700000200i64)
     let b_old = frecency_bonus(loaded, app, 1700000200i64 + 86400i64 * 21i64)
     assert b_fresh > b_old && b_old > 0i64
+    assert query_pick_key(loaded, "term") == "app:alacritty"
 }

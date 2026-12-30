@@ -22,7 +22,7 @@ priv fn shell_quote(s: str) -> str {
 priv fn spawn_detached(shell_line: str) needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: "sh"
-        args: ["-c", "nohup ${shell_line} >/dev/null 2>&1 &"]
+        args: ["-c", "nohup sh -c ${shell_quote(shell_line)} >/dev/null 2>&1 &"]
         cwd: ""
         stdout: .Null
         stderr: .Null
@@ -163,20 +163,79 @@ pub fn close_helium_tab(cdp_port: u64, tab_id: str) needs { std.sys.Net } {
 pub fn open_in_editor(path: str) needs { std.sys.Process } {
     if path.is_empty() { return }
     let q = shell_quote(path)
-    spawn_detached("ghostty +new-window -e nvim ${q}")
+    spawn_detached("alacritty -e nvim ${q}")
 }
 
 pub fn open_in_terminal(path: str, is_dir: bool) needs { std.sys.Process } {
     if path.is_empty() { return }
     let dir = if is_dir { path.clone() } else { parent_of(path) }
     let q = shell_quote(dir)
-    spawn_detached("ghostty +new-window --working-directory=${q}")
+    spawn_detached("alacritty --working-directory ${q}")
 }
 
 pub fn copy_to_clipboard(text: str) needs { std.sys.Process } {
     if text.is_empty() { return }
     let q = shell_quote(text)
     spawn_detached("printf '%s' ${q} | wl-copy")
+}
+
+pub fn kill_process(pid: str, force: bool) needs { std.sys.Process } {
+    if pid.is_empty() { return }
+    for i in 0..pid.len() {
+        let b = pid.byte(i)
+        if b < 48u8 || b > 57u8 { return }
+    }
+    let sig = if force { "-KILL" } else { "-TERM" }
+    let cmd = std.sys.Command {
+        program: "kill"
+        args: [sig, pid.clone()]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 1000000000u64
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return
+        std.sys.Nonzero { .. } => return
+    }
+}
+
+pub fn decode_image_preview_rgba(path: str, w: u64, h: u64) -> Option<std.bytes.Bytes> needs { std.sys.Process, std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let tmp = "/tmp/hemorrhagic-prev.rgba"
+    let geom = "${w}x${h}"
+    let cmd = std.sys.Command {
+        program: "magick"
+        args: [
+            path.clone(),
+            "-auto-orient",
+            "-thumbnail", geom.clone(),
+            "-gravity", "center",
+            "-background", "none",
+            "-extent", geom,
+            "-depth", "8",
+            "rgba:${tmp}",
+        ]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 1500000000u64
+    }
+    let ok = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    if !ok { return .None }
+    let expect = w * h * 4u64
+    let bytes = std.sys.Fs.read_regular_bounded(tmp, expect + 64u64) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+    if bytes.len() != expect { return .None }
+    .Some(move bytes)
 }
 
 pub fn entry_copy_value(e: Entry) -> str {
@@ -189,6 +248,8 @@ pub fn entry_copy_value(e: Entry) -> str {
         .Action => e.value.clone()
         .Ophelia => e.value.clone()
         .Calc => e.value.clone()
+        .Clipboard => if e.value.starts_with("txt:") { e.value[4..e.value.len()].clone() } else { e.title.clone() }
+        .Process => e.value.clone()
         .Music => if !e.extra.is_empty() { "${e.extra} - ${e.title}" } else { e.title.clone() }
         .Tab => if !e.extra.is_empty() { e.extra.clone() } else { e.title.clone() }
         .Window => e.title.clone()
@@ -201,7 +262,7 @@ pub fn activate_entry(e: Entry, shift_pressed: bool, ctrl_pressed: bool, idx: In
         .App => {
             if e.extra == "terminal" {
                 let q = shell_quote(e.value)
-                spawn_detached("ghostty +new-window -e sh -c ${q}")
+                spawn_detached("alacritty -e sh -c ${q}")
             } else {
                 spawn_detached(e.value)
             }
@@ -254,6 +315,39 @@ pub fn activate_entry(e: Entry, shift_pressed: bool, ctrl_pressed: bool, idx: In
             } else {
                 spawn_detached(e.value)
             }
+        }
+        .Clipboard => {
+            if e.value.starts_with("img:") {
+                let rest = e.value[4..e.value.len()]
+                let sep = rest.find("|") catch { NotFound {} => 0u64 }
+                let mime = if sep > 0u64 { rest[0..sep].clone() } else { "image/png" }
+                let path = if sep > 0u64 { rest[(sep + 1u64)..rest.len()].clone() } else { e.extra.clone() }
+                if !path.is_empty() {
+                    if shift_pressed {
+                        spawn_detached("imv ${shell_quote(path)}")
+                    } else {
+                        spawn_detached("wl-copy --type ${shell_quote(mime)} < ${shell_quote(path)}")
+                    }
+                }
+            } else if e.value.starts_with("blob:") {
+                let path = e.value[5..e.value.len()].clone()
+                if !path.is_empty() {
+                    spawn_detached("wl-copy < ${shell_quote(path)}")
+                }
+            } else if e.value.starts_with("txt:") {
+                let txt = e.value[4..e.value.len()].clone()
+                if shift_pressed && !e.extra.is_empty() {
+                    open_url_and_focus_helium(e.extra, idx)
+                } else {
+                    copy_to_clipboard(txt)
+                }
+            } else if e.value.starts_with("cliphist:") {
+                let id = e.value[9..e.value.len()].clone()
+                spawn_detached("printf '%s\t' ${shell_quote(id)} | cliphist decode | wl-copy")
+            }
+        }
+        .Process => {
+            kill_process(e.value, shift_pressed)
         }
         .Ophelia => {
             let qs_dir = if idx.home.is_empty() { "/home/waltz/Projects/quickshell" } else { "${idx.home}/Projects/quickshell" }

@@ -24,13 +24,18 @@ pub struct Bookmark {
     pub folder: str
 }
 
-priv const KNOWN_TLDS: [str; 58] = [
+priv const KNOWN_TLDS: [str; 53] = [
     "com", "org", "net", "io", "dev", "app", "ai", "gg", "co", "edu", "gov",
-    "rs", "sh", "tv", "me", "xyz", "cc", "to", "moe", "so", "fm", "is", "it",
-    "es", "pt", "pl", "uk", "de", "fr", "jp", "br", "ca", "au", "nl", "se",
+    "tv", "me", "xyz", "to", "moe", "fm", "is", "it",
+    "es", "pt", "uk", "de", "fr", "jp", "br", "ca", "au", "nl", "se",
     "ch", "eu", "in", "kr", "cn", "nz", "be", "at", "dk", "no", "fi", "cz",
     "info", "wiki", "cloud", "site", "page", "pro", "tech", "live", "news",
     "local", "lan",
+]
+
+// Code/file extensions that are also ccTLDs: only treat as URL when a `/` path is present (e.g. `docs.rs/serde`).
+priv const AMBIGUOUS_FILE_TLDS: [str; 5] = [
+    "rs", "sh", "so", "cc", "pl",
 ]
 
 pub fn default_bangs() -> Vec<Bang> {
@@ -147,6 +152,14 @@ priv fn is_known_tld(tld: str) -> bool {
     false
 }
 
+priv fn is_ambiguous_file_tld(tld: str) -> bool {
+    let low = std.text.ascii_lower_str(tld)
+    for k in AMBIGUOUS_FILE_TLDS {
+        if low == k { return true }
+    }
+    false
+}
+
 pub fn looks_like_url(raw: str) -> bool {
     let t = raw.trim()
     if t.is_empty() || has_whitespace(t) { return false }
@@ -168,7 +181,10 @@ pub fn looks_like_url(raw: str) -> bool {
     for l in labels {
         if !is_valid_host_label(l) { return false }
     }
-    is_known_tld(labels[labels.len() - 1u64])
+    let tld = labels[labels.len() - 1u64]
+    if is_known_tld(tld) { return true }
+    if is_ambiguous_file_tld(tld) && low.contains("/") { return true }
+    false
 }
 
 pub fn normalize_url(raw: str) -> str {
@@ -330,6 +346,13 @@ test "web URL detection handles 1-dot domains, IPv4:port, Tailscale, and shortha
     assert looks_like_url("gh/anomalyco/blood")
     assert !looks_like_url("notes.txt")
     assert !looks_like_url("shell.qml")
+    assert !looks_like_url("main.rs")
+    assert !looks_like_url("build.sh")
+    assert !looks_like_url("libfoo.so")
+    assert !looks_like_url("parser.cc")
+    assert !looks_like_url("script.pl")
+    assert looks_like_url("docs.rs/serde")
+    assert looks_like_url("https://docs.rs")
     assert !looks_like_url("firefox")
     assert normalize_url("github.com") == "https://github.com"
     assert normalize_url("100.117.26.7:8085") == "http://100.117.26.7:8085"
