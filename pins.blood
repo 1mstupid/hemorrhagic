@@ -32,6 +32,7 @@ priv fn pin_kind_str(kind: EntryKind) -> str {
         .Dir => "dir"
         .Music => "music"
         .Action => "action"
+        .Emoji => "emoji"
         .Shell => "shell"
         .Window => ""
         .Clipboard => ""
@@ -49,6 +50,7 @@ priv fn parse_pin_kind(raw: str) -> Option<EntryKind> {
         "dir" => .Some(.Dir)
         "music" => .Some(.Music)
         "action" => .Some(.Action)
+        "emoji" => .Some(.Emoji)
         "shell" => .Some(.Shell)
         _ => .None
     }

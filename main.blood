@@ -47,7 +47,7 @@ pub enum Msg {
     CloseSelected
     OpenEditor
     OpenTerminal
-    CopySelected
+    CopySelected { path_only: bool }
     ReloadIndex
     Quit
 }
@@ -76,6 +76,8 @@ pub struct AppState {
     pub icon_ids: Map<str, ui.ImageId> = Map.new()
     pub icon_failed: Set<str> = Set.new()
     pub icon_theme_light: bool = false
+    pub emoji_font: Option<EmojiFontIndex> = .None
+    pub emoji_font_tried: bool = false
     pub now_sec: i64 = 0i64
     pub peek_open: bool = false
     pub status_msg: str = ""
@@ -192,6 +194,8 @@ priv fn lookup_entry_icon_img(s: AppState, e: Entry) -> Option<ui.ImageId> {
     } else if e.kind is .Tab || e.kind is .Bookmark || e.kind is .Web {
         let (k, _, _, _) = entry_favicon_spec(e)
         k
+    } else if e.kind is .Emoji {
+        "em:${e.value}"
     } else {
         ""
     }
@@ -209,6 +213,19 @@ priv fn release_icon_cache(mut s: AppState, mut sh: ui.Window) needs { ui.Window
     }
     s.icon_ids = Map.new()
     s.icon_failed = Set.new()
+}
+
+priv fn evict_emoji_icons_if_needed(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    if icon_cache_budget_ok(s.icon_ids.len() + 8u64) { return }
+    let drop_keys: Vec<str> = []
+    s.icon_ids.for_each { k, _ =>
+        if k.starts_with("em:") { drop_keys.push(k.clone()) }
+    }
+    for k in drop_keys {
+        if s.icon_ids.remove(k) is .Some(id) {
+            if !id.is_none() { sh.release_image(id) }
+        }
+    }
 }
 
 priv fn sync_visible_icons(mut s: AppState, mut sh: ui.Window, mut scene: ui.Scene<Msg>) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -260,6 +277,34 @@ priv fn sync_visible_icons(mut s: AppState, mut sh: ui.Window, mut scene: ui.Sce
             } else {
                 s.icon_failed.insert(key)
             }
+        } else if e.kind is .Emoji {
+            let em_val = e.value.clone()
+            let key = "em:${em_val}"
+            if s.icon_ids.contains(key) || s.icon_failed.contains(key) { continue }
+            evict_emoji_icons_if_needed(mut s, mut sh)
+            if !icon_cache_budget_ok(s.icon_ids.len()) { break }
+            if !s.emoji_font_tried {
+                s.emoji_font_tried = true
+                let fp = find_emoji_font_path()
+                if !fp.is_empty() {
+                    s.emoji_font = load_emoji_font_index(fp)
+                }
+            }
+            if s.emoji_font is .Some(ef) {
+                if load_or_decode_emoji_rgba(ef, em_val, s.idx.home) is .Some(rgba) {
+                    let img_id = sh.upload_image(rgba.view_of(), ICON_PX, ICON_PX)
+                    if !img_id.is_none() {
+                        s.icon_ids.insert(key, img_id)
+                        uploaded = true
+                    } else {
+                        s.icon_failed.insert(key)
+                    }
+                } else {
+                    s.icon_failed.insert(key)
+                }
+            } else {
+                s.icon_failed.insert(key)
+            }
         }
     }
     if uploaded {
@@ -280,6 +325,7 @@ priv fn entry_icon(e: Entry) -> str {
         .Action => "󰢻"
         .Clipboard => if e.value.starts_with("img:") { "󰥶" } else { "󰅌" }
         .Process => ""
+        .Emoji => "󰞅"
         .Ophelia => "󰙴"
         .Shell => ""
     }
@@ -303,6 +349,7 @@ priv fn section_title(mode: QueryMode, file_root: str, home: str, showing_pins: 
         .Actions => "Actions"
         .Clipboard => "Clipboard"
         .Processes => "Processes"
+        .Emoji => "Emoji"
         .Ophelia => "Ophelia"
         .PathBrowse => "Directory"
         .Shell => "Shell"
@@ -475,6 +522,7 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 59u32 }, ctrl, Msg.SetScope { scope: .Actions, toggle: true })    // Ctrl+; -> act
         v.key(ui.KeyIn.Char { ch: 118u32 }, ctrl_shift, Msg.SetScope { scope: .Clipboard, toggle: true }) // physical Ctrl+v (remapped past TextField paste) -> clp
         v.key(ui.KeyIn.Char { ch: 112u32 }, ctrl, Msg.SetScope { scope: .Processes, toggle: true }) // Ctrl+p -> prc
+        v.key(ui.KeyIn.Char { ch: 46u32 }, ctrl, Msg.SetScope { scope: .Emoji, toggle: true })      // Ctrl+. -> emj
         v.key(ui.KeyIn.Char { ch: 115u32 }, ctrl, Msg.SetScope { scope: .Shell, toggle: true })     // Ctrl+s -> cmd
 
         // Homerow Hint Mode: fast `jk` chord or Ctrl+i -> tap a s d f j k l ; (Shift for secondary)
@@ -490,7 +538,8 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 120u32 }, ctrl, Msg.CloseSelected)  // Ctrl+x (close win/tab/kill proc)
         v.key(ui.KeyIn.Char { ch: 101u32 }, ctrl, Msg.OpenEditor)     // Ctrl+e (nvim)
         v.key(ui.KeyIn.Char { ch: 111u32 }, ctrl, Msg.OpenTerminal)   // Ctrl+o (alacritty)
-        v.key(ui.KeyIn.Char { ch: 99u32 }, ctrl, Msg.CopySelected)    // Ctrl+c
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ctrl, Msg.CopySelected { path_only: false })        // Ctrl+c (yank file / value)
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ctrl_shift, Msg.CopySelected { path_only: true })   // Ctrl+Shift+c (yank path)
         v.key(ui.KeyIn.Char { ch: 114u32 }, ctrl, Msg.ReloadIndex)    // Ctrl+r
 
         // Unified floating pill / expanded card
@@ -512,7 +561,8 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
                     v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.DrillIn)
                     v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.StepUp)
                 }
-                v.on_key(ui.KeyIn.Char { ch: 121u32 }, ctrl, Msg.CopySelected)
+                v.on_key(ui.KeyIn.Char { ch: 121u32 }, ctrl, Msg.CopySelected { path_only: false })
+                v.on_key(ui.KeyIn.Char { ch: 121u32 }, ctrl_shift, Msg.CopySelected { path_only: true })
                 if s.hint_mode {
                     v.text("msg", "hint", hint_pill_txt)
                 } else if !s.status_msg.is_empty() {
@@ -665,6 +715,15 @@ priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: 
         if from_hint && s.results.len() > 0u64 {
             s.hint_mode = true
         }
+        cmds.focus(search_field_id())
+    } else if e.kind is .Emoji && shift {
+        // Shift+Enter on Emoji copies inline without dismissing the launcher.
+        let ts = now_epoch_sec()
+        frecency_record(mut s.idx.frecency, e, ts)
+        save_frecency(s.idx.home, s.idx.frecency)
+        copy_to_clipboard(e.value)
+        s.status_msg = "copied"
+        s.hint_mode = from_hint && s.results.len() > 0u64
         cmds.focus(search_field_id())
     } else {
         // Keep the live-previewed window/tab when committing an activation.
@@ -937,13 +996,29 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 }
             }
         }
-        .CopySelected => {
+        .CopySelected { path_only } => {
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
-                let val = entry_copy_value(e)
-                if !val.is_empty() {
-                    copy_to_clipboard(val)
-                    s.status_msg = "copied"
+                if !path_only && (e.kind is .File || e.kind is .Dir) {
+                    if !e.value.is_empty() {
+                        copy_file_to_clipboard(e.value)
+                        s.status_msg = if e.kind is .Dir { "copied folder" } else { "copied file" }
+                    }
+                } else if !path_only && (e.kind is .Clipboard) && e.value.starts_with("img:") {
+                    let rest = e.value[4..e.value.len()]
+                    let sep = rest.find("|") catch { NotFound {} => 0u64 }
+                    let mime = if sep > 0u64 { rest[0..sep].clone() } else { "image/png" }
+                    let path = if sep > 0u64 { rest[(sep + 1u64)..rest.len()].clone() } else { e.extra.clone() }
+                    if !path.is_empty() {
+                        copy_image_file_to_clipboard(mime, path)
+                        s.status_msg = "copied image"
+                    }
+                } else {
+                    let val = entry_copy_value(e)
+                    if !val.is_empty() {
+                        copy_to_clipboard(val)
+                        s.status_msg = if path_only && (e.kind is .File || e.kind is .Dir) { "copied path" } else { "copied" }
+                    }
                 }
             }
         }

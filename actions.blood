@@ -217,6 +217,52 @@ pub fn copy_to_clipboard(text: str) needs { std.sys.Process } {
     spawn_detached("printf '%s' ${q} | wl-copy")
 }
 
+// Converts an absolute filesystem path into a standards-compliant `file://` URI
+// with RFC 3986 percent-encoding (handles spaces, parens, `#`, `%`, and UTF-8 bytes).
+pub fn file_path_to_uri(path: str) -> str {
+    if path.is_empty() { return "" }
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    out.push_str("file://")
+    if !path.starts_with("/") {
+        out.push_byte(47u8)
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let safe = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 47u8 || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex[(b >> 4u8).to_u64() & 15u64])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// Copies an actual file or directory onto the Wayland clipboard as `text/uri-list`
+// so browsers, chat apps (Discord/Telegram), and file managers paste the file itself.
+pub fn copy_file_to_clipboard(path: str) needs { std.sys.Process } {
+    let uri = file_path_to_uri(path)
+    if uri.is_empty() { return }
+    let q = shell_quote(uri)
+    spawn_detached("printf '%s\\r\\n' ${q} | wl-copy --type text/uri-list")
+}
+
+// Copies a clipboard image entry's raw image bytes back onto the Wayland clipboard.
+pub fn copy_image_file_to_clipboard(mime: str, path: str) needs { std.sys.Process } {
+    if path.is_empty() { return }
+    let m = if mime.is_empty() { "image/png" } else { mime.clone() }
+    spawn_detached("wl-copy --type ${shell_quote(m)} < ${shell_quote(path)}")
+}
+
 pub fn kill_process(pid: str, force: bool) needs { std.sys.Process } {
     if pid.is_empty() { return }
     for i in 0..pid.len() {
@@ -1020,6 +1066,7 @@ pub fn entry_copy_value(e: Entry) -> str {
         .Shell => e.value.clone()
         .Action => e.value.clone()
         .Ophelia => e.value.clone()
+        .Emoji => e.value.clone()
         .Clipboard => if e.value.starts_with("txt:") { e.value[4..e.value.len()].clone() } else { e.title.clone() }
         .Process => e.value.clone()
         .Music => if !e.extra.is_empty() { "${e.extra} - ${e.title}" } else { e.title.clone() }
@@ -1154,6 +1201,9 @@ pub fn activate_entry(e: Entry, shift_pressed: bool, ctrl_pressed: bool, idx: In
         .Shell => {
             spawn_detached(e.value)
         }
+        .Emoji => {
+            copy_to_clipboard(e.value)
+        }
     }
 }
 
@@ -1196,4 +1246,8 @@ test "file_type_icon and preview classifiers recognize code, media, archives, an
     assert down is .Some(d2) && d2.w == 2u64 && d2.h == 1u64
         && d2.rgba.view_of()[0] == 40u8 && d2.rgba.view_of()[1] == 50u8 && d2.rgba.view_of()[2] == 60u8
         && d2.rgba.view_of()[4] == 150u8 && d2.rgba.view_of()[7] == 255u8
+
+    assert file_path_to_uri("/home/waltz/doc.pdf") == "file:///home/waltz/doc.pdf"
+    assert file_path_to_uri("/home/waltz/My Book (1) #2%.epub") == "file:///home/waltz/My%20Book%20%281%29%20%232%25.epub"
+    assert file_path_to_uri("/home/waltz/Analítica.pdf") == "file:///home/waltz/Anal%C3%ADtica.pdf"
 }

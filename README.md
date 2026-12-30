@@ -38,6 +38,7 @@ hemorrhagic --bench  # index + 1,000-query benchmark on live corpus
 | `Ctrl+;` | `!` | Lumin shell actions & custom aliases |
 | `Ctrl+v` | `%` | Clipboard history (images & long texts w/ side layer-shell popout; `Ctrl+Shift+v` pastes into the input bar) |
 | `Ctrl+p` | `$` | Running processes (`/proc`, sorted by RSS) |
+| `Ctrl+.` | `:` | Emoji picker (full-color `Noto Color Emoji` rendered natively from font `CBDT` PNGs; `Enter` copies & closes, `Shift+Enter` copies inline) |
 | `Ctrl+s` | `>` | Run shell command |
 | — | `?` | Ask Ophelia (`Shift+Enter` asks in background) |
 | `Tab` / `Shift+Tab` | — | Cycle scopes forward / backward |
@@ -56,7 +57,7 @@ hemorrhagic --bench  # index + 1,000-query benchmark on live corpus
 | `Backspace` (empty query) | Step up directory, exit scope, or collapse panel |
 | `Ctrl+x` | Close selected Hyprland window / Helium tab, or `SIGTERM` selected process |
 | `Ctrl+e` / `Ctrl+o` | Open selected file/folder in `nvim` / `alacritty` |
-| `Ctrl+y` / `Ctrl+c` | Copy selected path, URL, PID, command, or track to Wayland clipboard (`wl-copy`) |
+| `Ctrl+y` / `Ctrl+c` | Copy selected file/folder to Wayland clipboard (`text/uri-list` so apps & browsers paste the actual file), clipboard image bytes, or URL/PID/command/track (`Ctrl+Shift+y` / `Ctrl+Shift+c` copies the plain text path) |
 | `Ctrl+Shift+v` | Paste Wayland clipboard text into the search bar |
 | `Ctrl+u` | Clear query / reset scope |
 | `Ctrl+r` | Reload theme, pins & re-index all providers |

@@ -7,7 +7,7 @@ namespace hemorrhagic
 
 pub const ICON_PX: u64 = 44u64
 priv const ICON_RGBA_BYTES: u64 = 7744u64 // 44 * 44 * 4
-priv const MAX_GPU_ICONS: u64 = 128u64
+priv const MAX_GPU_ICONS: u64 = 192u64
 
 priv const DARK_THEMES: [str; 5] = [
     "Papirus-Dark", "Papirus", "hicolor", "breeze-dark", "Adwaita",

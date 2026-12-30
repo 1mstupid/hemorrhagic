@@ -28,6 +28,7 @@ pub fn frecency_key(e: Entry) -> str {
         .Clipboard => ""
         .Process => ""
         .Window => ""
+        .Emoji => "emoji:${e.value}"
         .Shell => ""
         .Ophelia => ""
     }

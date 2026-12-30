@@ -15,6 +15,7 @@ pub enum QueryMode {
     Actions
     Clipboard
     Processes
+    Emoji
     Ophelia
     PathBrowse
     Shell
@@ -74,6 +75,9 @@ pub fn detect_mode(raw: str) -> (QueryMode, str) {
     if trimmed.starts_with("?") {
         return (.Ophelia, trimmed[1..trimmed.len()].trim().clone())
     }
+    if trimmed.starts_with(":") {
+        return (.Emoji, trimmed[1..trimmed.len()].trim().clone())
+    }
     if trimmed == "~" || trimmed == "~/" {
         return (.Files, "")
     }
@@ -130,7 +134,8 @@ pub fn cycle_scope(cur: QueryMode, reverse: bool) -> QueryMode {
             .Music => .Actions
             .Actions => .Clipboard
             .Clipboard => .Processes
-            .Processes => .Shell
+            .Processes => .Emoji
+            .Emoji => .Shell
             .Shell => .Unified
             .Ophelia => .Unified
             .PathBrowse => .Unified
@@ -138,7 +143,8 @@ pub fn cycle_scope(cur: QueryMode, reverse: bool) -> QueryMode {
     } else {
         match cur {
             .Unified => .Shell
-            .Shell => .Processes
+            .Shell => .Emoji
+            .Emoji => .Processes
             .Processes => .Clipboard
             .Clipboard => .Actions
             .Actions => .Music
@@ -167,6 +173,7 @@ pub fn scope_label(mode: QueryMode, browsing: bool) -> str {
         .Actions => "act"
         .Clipboard => "clp"
         .Processes => "prc"
+        .Emoji => "emj"
         .Ophelia => "ask"
         .PathBrowse => "dir"
         .Shell => "cmd"
@@ -186,6 +193,7 @@ pub fn kind_badge(kind: EntryKind) -> str {
         .Action => "act"
         .Clipboard => "clp"
         .Process => "prc"
+        .Emoji => "emj"
         .Ophelia => "ask"
         .Shell => "cmd"
     }
@@ -846,6 +854,7 @@ priv fn materialize_refs(refs: [ScoreRef], idx: Index, path_entries: [Entry]) ->
             6u8 => out.push(idx.actions[r.idx].clone())
             7u8 => out.push(idx.clipboard[r.idx].clone())
             8u8 => out.push(idx.processes[r.idx].clone())
+            10u8 => out.push(idx.emojis[r.idx].clone())
             _ => out.push(path_entries[r.idx].clone())
         }
     }
@@ -1063,6 +1072,16 @@ pub fn rank_scoped_with_root(
             collect_topk(mut m, 8u8, idx.processes.view_of(), idx.frecency, "", now_sec, term, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
             return materialize_refs(top.view_of(), idx, path_entries)
         }
+        .Emoji => {
+            if term.is_empty() {
+                return top_by_frecency(idx.emojis.view_of(), idx.frecency, now_sec, limit)
+            }
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 10u8, idx.emojis.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
+            return materialize_refs(top.view_of(), idx, path_entries)
+        }
         .Unified => ()
     }
 
@@ -1142,6 +1161,7 @@ test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
         actions: [
             make_entry(.Action, "Wallpaper Picker", "wallpapers", "quickshell -p '/home/waltz/Projects/quickshell' ipc call wallpapers toggle", "background image", "Wallpaper Picker wallpapers background image", false, 0u64, false),
         ]
+        emojis: build_emoji_entries()
         user_bangs: [
             Bang { key: "ytm", name: "YouTube Music", url: "https://music.youtube.com/search?q=%s" },
         ]
@@ -1176,6 +1196,11 @@ test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
 
     let r8 = rank_all(mut m, idx, "?explain nix flakes", [], 10u64)
     assert r8.len() == 1u64 && r8[0].kind is .Ophelia && r8[0].value == "explain nix flakes"
+
+    let r_em = rank_all(mut m, idx, ":fire", [], 10u64)
+    assert r_em.len() >= 1u64 && r_em[0].kind is .Emoji && r_em[0].value == "🔥"
+    let r_em2 = rank_scoped(mut m, idx, .Emoji, "skull", [], 0i64, 10u64)
+    assert r_em2.len() >= 1u64 && r_em2[0].value == "💀"
 
     idx.pins = [PinItem { kind: "app", title: "Ghostty", subtitle: "Terminal", value: "ghostty", extra: "ghostty.desktop" }]
     let r_pins = rank_scoped(mut m, idx, .Unified, "", [], 0i64, 10u64)

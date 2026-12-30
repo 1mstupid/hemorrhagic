@@ -24,6 +24,7 @@ pub enum EntryKind {
     Clipboard
     Process
     Ophelia
+    Emoji
     Shell
 }
 
@@ -133,6 +134,7 @@ pub struct Index {
     pub actions: Vec<Entry> = []
     pub clipboard: Vec<Entry> = []
     pub processes: Vec<Entry> = []
+    pub emojis: Vec<Entry> = []
     pub user_bangs: Vec<Bang> = []
     pub pins: Vec<PinItem> = []
     pub frecency: Frecency = Frecency {}
@@ -1102,6 +1104,7 @@ pub fn build_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process, 
     let actions = build_shell_actions(home)
     let clipboard = scan_clipboard(home)
     let processes = scan_processes()
+    let emojis = build_emoji_entries()
     let user_bangs = scan_user_bangs(home)
     let pins = load_pins(home)
     let frecency = load_frecency(home)
@@ -1118,6 +1121,7 @@ pub fn build_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process, 
         actions
         clipboard
         processes
+        emojis
         user_bangs
         pins
         frecency
