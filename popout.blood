@@ -412,6 +412,9 @@ priv enum PopTarget {
     None
     Image { path: str, title: str }
     Video { path: str, title: str }
+    Pdf { path: str, title: str }
+    Audio { path: str, title: str }
+    MusicArt { uri: str, title: str, sub: str }
     Text { key: str, raw: str, blob_path: str, title: str }
     FileText { path: str, title: str }
     DirList { path: str, title: str }
@@ -443,6 +446,10 @@ priv fn selected_popout_target(s: AppState) -> PopTarget {
         }
         return .None
     }
+    if sel.kind is .Music {
+        if sel.value.is_empty() { return .None }
+        return .MusicArt { uri: sel.value.clone(), title: sel.title.clone(), sub: sel.subtitle.clone() }
+    }
     if sel.kind is .Dir {
         if sel.value.is_empty() { return .None }
         return .DirList { path: sel.value.clone(), title: sel.title.clone() }
@@ -454,6 +461,12 @@ priv fn selected_popout_target(s: AppState) -> PopTarget {
         }
         if is_video_file(sel.value) {
             return .Video { path: sel.value.clone(), title: sel.title.clone() }
+        }
+        if is_pdf_file(sel.value) {
+            return .Pdf { path: sel.value.clone(), title: sel.title.clone() }
+        }
+        if is_audio_file(sel.value) {
+            return .Audio { path: sel.value.clone(), title: sel.title.clone() }
         }
         if is_archive_file(sel.value) {
             return .Archive { path: sel.value.clone(), title: sel.title.clone() }
@@ -558,7 +571,7 @@ priv fn show_popout_lines(mut pop: ImagePopout, main_sh: ui.Window, pal: Palette
     pop.win = .Some(move mw)
 }
 
-pub fn sync_image_popout(mut pop: ImagePopout, s: AppState, main_sh: ui.Window) needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Fs } {
+pub fn sync_image_popout(mut pop: ImagePopout, s: AppState, main_sh: ui.Window) needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Env } {
     let target = selected_popout_target(s)
     match target {
         .None => {
@@ -592,6 +605,51 @@ pub fn sync_image_popout(mut pop: ImagePopout, s: AppState, main_sh: ui.Window) 
                 return
             }
             show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, "video")
+        }
+        .Pdf { path, title } => {
+            let want_key = "pdf:${path}"
+            if want_key == pop.key {
+                present_popout_unchanged(mut pop, s.pal)
+                return
+            }
+            let .Some((dec, pages)) = decode_pdf_preview(path, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) else {
+                hide_popout(mut pop)
+                pop.key = want_key
+                return
+            }
+            let dims = if pages == 1u64 { "1 page" } else if pages > 1u64 { "${pages} pages" } else { "PDF" }
+            show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, dims)
+        }
+        .Audio { path, title } => {
+            let want_key = "aud:${path}"
+            if want_key == pop.key {
+                present_popout_unchanged(mut pop, s.pal)
+                return
+            }
+            if decode_audio_art_preview(path, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some(dec) {
+                show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, "cover")
+                return
+            }
+            if read_audio_meta_lines(path) is .Some((lines, dims)) {
+                show_popout_lines(mut pop, main_sh, s.pal, want_key, move lines, title, dims)
+                return
+            }
+            hide_popout(mut pop)
+            pop.key = want_key
+        }
+        .MusicArt { uri, title, sub } => {
+            let want_key = "mus:${uri}"
+            if want_key == pop.key {
+                present_popout_unchanged(mut pop, s.pal)
+                return
+            }
+            let .Some(dec) = decode_mpd_art_preview(uri, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) else {
+                hide_popout(mut pop)
+                pop.key = want_key
+                return
+            }
+            let dims = if !sub.is_empty() { truncate_text(sub, 20u64) } else { "album art" }
+            show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, dims)
         }
         .FileText { path, title } => {
             let want_key = "ftxt:${path}"

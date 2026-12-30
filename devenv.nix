@@ -183,6 +183,7 @@ in {
       pkgs.vulkan-headers
       pkgs.vulkan-tools
       pkgs.wayland-protocols
+      pkgs.poppler-utils
     ]
     ++ uiDevLibs
     ++ map lib.getDev (lib.filter (p: p ? dev) uiDevLibs);

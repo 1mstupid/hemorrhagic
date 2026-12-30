@@ -594,6 +594,122 @@ pub fn mpd_control(action: str) -> bool needs { std.sys.Net, std.sys.Unix, std.s
     ok
 }
 
+pub struct MpdBinHeader {
+    pub total_size: u64
+    pub chunk_len: u64
+    pub data_start: u64
+}
+
+// Parses an MPD binary response header (`size: N\n[type: ...\n]binary: B\n<data>\nOK\n`).
+// Returns `.Some(hdr)` when the full header up to `binary: B\n` is present.
+pub fn parse_mpd_binary_header(view: [u8]) -> Option<MpdBinHeader> {
+    let bin_pos = if view.len() >= 8u64
+        && view[0] == 98u8 && view[1] == 105u8 && view[2] == 110u8 && view[3] == 97u8
+        && view[4] == 114u8 && view[5] == 121u8 && view[6] == 58u8 && view[7] == 32u8 {
+        0u64
+    } else if find_bytes_from(view, b"\nbinary: ", 0u64) is .Some(p) {
+        p + 1u64
+    } else {
+        return .None
+    }
+    let .Some(nl) = find_bytes_from(view, b"\n", bin_pos) else { return .None }
+    let hdr_str = bytes_slice_to_str(view, 0u64, nl)
+    let total_size: u64 = 0u64
+    let chunk_len: u64 = 0u64
+    for line in hdr_str.lines() {
+        if line.starts_with("size: ") {
+            total_size = std.num.parse_u64(line[6..line.len()].trim()) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+        } else if line.starts_with("binary: ") {
+            chunk_len = std.num.parse_u64(line[8..line.len()].trim()) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+        }
+    }
+    .Some(MpdBinHeader { total_size, chunk_len, data_start: nl + 1u64 })
+}
+
+priv fn mpd_fetch_binary_cmd(fd: std.os.Fd, verb: str, esc_uri: str) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let max_art: u64 = 8388608u64 // 8 MB cap
+    let out: Vec<u8> = Vec.with_capacity(65536u64)
+    let offset: u64 = 0u64
+    let total_size: u64 = 0u64
+
+    for _chunk in 0..1024u64 {
+        let wire = "${verb} \"${esc_uri}\" ${offset}\n"
+        let sent = try {
+            std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !sent { return .None }
+
+        let buf = std.bytes.Bytes.with_capacity(16384u64)
+        let hdr_opt: Option<MpdBinHeader> = .None
+        let failed = false
+        let empty_ok = false
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut buf, 32768u64) catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0u64 { failed = true; break }
+            let view = buf.view_of()
+            if hdr_opt is .None {
+                if parse_mpd_binary_header(view) is .Some(h) {
+                    hdr_opt = .Some(h)
+                } else {
+                    let st = mpd_last_line_kind(view)
+                    if st == 1u8 { empty_ok = true; break }
+                    if st == 2u8 { failed = true; break }
+                    if view.len() > 2048u64 { failed = true; break }
+                }
+            }
+            if hdr_opt is .Some(h) {
+                let need = h.data_start + h.chunk_len + 4u64 // data + "\nOK\n"
+                if view.len() >= need { break }
+            }
+        }
+        if failed { return .None }
+        if empty_ok { break }
+        let .Some(h) = hdr_opt else { break }
+        if total_size == 0u64 {
+            total_size = h.total_size
+            if total_size == 0u64 || total_size > max_art { return .None }
+        }
+        if h.chunk_len == 0u64 { break }
+        let view = buf.view_of()
+        let end = h.data_start + h.chunk_len
+        if end > view.len() { return .None }
+        for b in h.data_start..end {
+            out.push(view[b])
+        }
+        offset += h.chunk_len
+        if offset >= total_size || out.len() >= max_art { break }
+    }
+
+    if out.len() == 0u64 { return .None }
+    .Some(move out)
+}
+
+// Fetches cover art bytes directly from MPD over loopback TCP (`readpicture` then `albumart`).
+pub fn mpd_fetch_cover_art(uri: str) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    if uri.is_empty() { return .None }
+    let .Some(fd) = mpd_connect() else { return .None }
+    let esc = mpd_escape(uri)
+    let embedded = mpd_fetch_binary_cmd(fd, "readpicture", esc)
+    if embedded is .Some(bytes) {
+        std.sys.Net.close_quiet(move fd)
+        return .Some(move bytes)
+    }
+    let folder = mpd_fetch_binary_cmd(fd, "albumart", esc)
+    std.sys.Net.close_quiet(move fd)
+    folder
+}
+
 test "cdp_sanitize_url_for_request and parse_http_head handle query strings and headers" {
     assert cdp_sanitize_url_for_request("https://example.com/a?b=1&c=hello world#top")
         == "https://example.com/a?b=1&c=hello%20world#top"
@@ -613,4 +729,6 @@ test "parse_mpd_listallinfo extracts tagged and untagged tracks with formatted d
     assert tracks[1].title == "untitled_demo"
     assert tracks[1].subtitle == "raw · 1:05"
     assert mpd_escape("a\"b\\c") == "a\\\"b\\\\c"
+    let raw_bin = std.bytes.of_str("size: 77458\ntype: image/jpeg\nbinary: 4\nABCD\nOK\n")
+    assert parse_mpd_binary_header(raw_bin.view_of()) is .Some(bh) && bh.total_size == 77458u64 && bh.chunk_len == 4u64
 }

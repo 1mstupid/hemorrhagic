@@ -286,6 +286,10 @@ pub fn is_audio_file(path: str) -> bool {
         || low.ends_with(".wma")
 }
 
+pub fn is_pdf_file(path: str) -> bool {
+    std.text.ascii_lower_str(path).ends_with(".pdf")
+}
+
 pub fn is_archive_file(path: str) -> bool {
     let low = std.text.ascii_lower_str(path)
     low.ends_with(".zip")
@@ -429,6 +433,220 @@ pub fn decode_video_preview(path: str, max_w: u64, max_h: u64) -> Option<Decoded
     let res = decode_image_preview(frame_png, max_w, max_h)
     let _ = try { std.sys.Fs.remove(frame_png)? } catch { std.sys.IoError { .. } => () }
     res
+}
+
+priv fn pdf_page_count(path: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "pdfinfo"
+        args: [path.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 600000000u64
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return 0u64
+        std.sys.Nonzero { .. } => return 0u64
+    }
+    for line in out.stdout.lines() {
+        if line.starts_with("Pages:") {
+            let val = line[6..line.len()].trim()
+            return std.num.parse_u64(val) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+        }
+    }
+    0u64
+}
+
+pub fn decode_pdf_preview(path: str, max_w: u64, max_h: u64) -> Option<(DecodedPreview, u64)> needs { std.sys.Process, std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let prefix = "/tmp/hemorrhagic-pdf"
+    let out_png = "/tmp/hemorrhagic-pdf.png"
+    let _ = try { std.sys.Fs.remove(out_png)? } catch { std.sys.IoError { .. } => () }
+
+    // 1. Prefer poppler's `pdftoppm` (~15-30ms for page 1).
+    let cmd1 = std.sys.Command {
+        program: "pdftoppm"
+        args: ["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "600", path.clone(), prefix]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 2000000000u64
+    }
+    let ok = try {
+        let _ = std.sys.Process.run(cmd1)?
+        std.sys.Fs.exists(out_png) catch { std.sys.IoError { .. } => false }
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+
+    // 2. Fallback to MuPDF `mutool` if installed.
+    if !ok {
+        let cmd2 = std.sys.Command {
+            program: "mutool"
+            args: ["draw", "-F", "png", "-o", out_png.clone(), "-r", "96", path.clone(), "1"]
+            cwd: ""
+            stdout: .Null
+            stderr: .Null
+            timeout_ns: 2000000000u64
+        }
+        ok = try {
+            let _ = std.sys.Process.run(cmd2)?
+            std.sys.Fs.exists(out_png) catch { std.sys.IoError { .. } => false }
+        } catch {
+            std.sys.IoError { .. } => false
+            std.sys.Nonzero { .. } => false
+        }
+    }
+
+    // 3. Fallback to ImageMagick (when Ghostscript is available in PATH).
+    if !ok {
+        let res_direct = decode_image_preview(path, max_w, max_h)
+        if res_direct is .Some(dec) {
+            return .Some((move dec, pdf_page_count(path)))
+        }
+        return .None
+    }
+
+    let res = decode_image_preview(out_png, max_w, max_h)
+    let _ = try { std.sys.Fs.remove(out_png)? } catch { std.sys.IoError { .. } => () }
+    let .Some(dec) = res else { return .None }
+    .Some((move dec, pdf_page_count(path)))
+}
+
+priv const COVER_NAMES: [str; 8] = [
+    "cover.jpg", "cover.png", "folder.jpg", "folder.png",
+    "front.jpg", "front.png", "album.jpg", "album.png",
+]
+
+pub fn decode_audio_art_preview(path: str, max_w: u64, max_h: u64) -> Option<DecodedPreview> needs { std.sys.Process, std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let art_png = "/tmp/hemorrhagic-audio-art.png"
+    let _ = try { std.sys.Fs.remove(art_png)? } catch { std.sys.IoError { .. } => () }
+    let cmd = std.sys.Command {
+        program: "ffmpeg"
+        args: ["-y", "-v", "error", "-i", path.clone(), "-an", "-map", "0:v:0", "-frames:v", "1", art_png.clone()]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 1500000000u64
+    }
+    let ok = try {
+        let _ = std.sys.Process.run(cmd)?
+        std.sys.Fs.exists(art_png) catch { std.sys.IoError { .. } => false }
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    if ok {
+        let res = decode_image_preview(art_png, max_w, max_h)
+        let _ = try { std.sys.Fs.remove(art_png)? } catch { std.sys.IoError { .. } => () }
+        if res is .Some(dec) { return .Some(move dec) }
+    }
+    // Fallback: check sibling folder artwork (`cover.jpg`, `folder.png`, etc.).
+    let dir = parent_of(path)
+    if !dir.is_empty() && dir != "/" {
+        for cn in COVER_NAMES {
+            let cand = "${dir}/${cn}"
+            let ex = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+            if ex {
+                if decode_image_preview(cand, max_w, max_h) is .Some(dec) {
+                    return .Some(move dec)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn decode_mpd_art_preview(uri: str, max_w: u64, max_h: u64) -> Option<DecodedPreview> needs { std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let .Some(raw) = mpd_fetch_cover_art(uri) else { return .None }
+    let tmp = "/tmp/hemorrhagic-mpd-art.img"
+    let wrote = try {
+        std.sys.Fs.write(tmp, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote { return .None }
+    let res = decode_image_preview(tmp, max_w, max_h)
+    let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+    res
+}
+
+pub fn read_audio_meta_lines(path: str) -> Option<(Vec<str>, str)> needs { std.sys.Process } {
+    if path.is_empty() { return .None }
+    let cmd = std.sys.Command {
+        program: "ffprobe"
+        args: [
+            "-v", "error",
+            "-show_entries", "format=duration,bit_rate:stream=codec_name,sample_rate,channels:format_tags=title,artist,album,date",
+            "-of", "default=noprint_wrappers=1",
+            path.clone(),
+        ]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 1000000000u64
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let title = ""
+    let artist = ""
+    let album = ""
+    let date = ""
+    let codec = ""
+    let sr = ""
+    let br_kbps: u64 = 0u64
+    let dur_secs: u64 = 0u64
+
+    for raw_ln in out.stdout.lines() {
+        let ln = raw_ln.trim()
+        let eq = ln.find("=") catch { NotFound {} => continue }
+        let k = std.text.ascii_lower_str(ln[0..eq].trim())
+        let v = ln[(eq + 1u64)..ln.len()].trim()
+        if v.is_empty() { continue }
+        if k == "tag:title" && title.is_empty() { title = v.clone() }
+        else if k == "tag:artist" && artist.is_empty() { artist = v.clone() }
+        else if k == "tag:album" && album.is_empty() { album = v.clone() }
+        else if k == "tag:date" && date.is_empty() { date = v.clone() }
+        else if k == "codec_name" && codec.is_empty() { codec = v.clone() }
+        else if k == "sample_rate" && sr.is_empty() { sr = v.clone() }
+        else if k == "bit_rate" && br_kbps == 0u64 {
+            let b = std.num.parse_u64(v) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            br_kbps = b / 1000u64
+        } else if k == "duration" && dur_secs == 0u64 {
+            let dot = v.find(".") catch { NotFound {} => v.len() }
+            dur_secs = std.num.parse_u64(v[0..dot].trim()) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+    }
+
+    let lines: Vec<str> = []
+    if !title.is_empty() { lines.push("Title:   ${title}") }
+    if !artist.is_empty() { lines.push("Artist:  ${artist}") }
+    if !album.is_empty() { lines.push("Album:   ${album}") }
+    if !date.is_empty() { lines.push("Date:    ${date}") }
+    let dur = format_duration(dur_secs)
+    if !dur.is_empty() { lines.push("Length:  ${dur}") }
+    let spec = ""
+    if !codec.is_empty() { spec.push(codec) }
+    if br_kbps > 0u64 {
+        if !spec.is_empty() { spec.push(" · ") }
+        spec.push("${br_kbps} kbps")
+    }
+    if !sr.is_empty() {
+        if !spec.is_empty() { spec.push(" · ") }
+        spec.push("${sr} Hz")
+    }
+    if !spec.is_empty() { lines.push("Format:  ${spec}") }
+    if lines.len() == 0u64 { return .None }
+    let dims = if !dur.is_empty() { dur } else if !codec.is_empty() { codec } else { "audio" }
+    .Some((move lines, dims))
 }
 
 pub fn read_text_file_preview(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {

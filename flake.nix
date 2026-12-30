@@ -257,6 +257,7 @@
         if [ -z "\''${VK_DRIVER_FILES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then
           export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json
         fi
+        export PATH="${pkgs.poppler-utils}/bin\''${PATH:+:\$PATH}"
         export LD_LIBRARY_PATH="${lib.getLib pkgs.vulkan-loader}/lib:/run/opengl-driver/lib\''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
         exec "$out/bin/.hemorrhagic-unwrapped" "\$@"
         EOF
@@ -311,6 +312,7 @@
           pkgs.vulkan-headers
           pkgs.vulkan-tools
           pkgs.wayland-protocols
+          pkgs.poppler-utils
         ]
         ++ uiDevLibs
         ++ map lib.getDev (lib.filter (p: p ? dev) uiDevLibs);
