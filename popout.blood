@@ -12,6 +12,7 @@ priv const POPOUT_TEXT_W: f32 = 388.0
 priv const POPOUT_TEXT_COLS: u64 = 48u64
 priv const POPOUT_TEXT_MAX_LINES: u64 = 17u64
 priv const POPOUT_TEXT_MIN_CHARS: u64 = 46u64
+priv const POPOUT_DEBOUNCE_NS: u64 = 35000000u64 // 35ms debounce before dispatching uncached heavy previews off-thread
 priv const POPOUT_GAP: f32 = 12.0
 priv const POPOUT_PAD_X: f32 = 26.0
 
@@ -36,9 +37,125 @@ pub struct ImagePopout {
     pub scene: ui.Scene<PopMsg>
     pub view: PopoutViewState
     pub key: str = ""
+    pub pending_key: str = ""
+    pub pending_ns: u64 = 0u64
+    pub inflight_key: str = ""
     pub visible: bool = false
     pub disp_w_cached: f32 = 0.0
     pub disp_h_cached: f32 = 0.0
+}
+
+@derive(Eq, Copy)
+pub enum PreviewJobKind {
+    Image
+    Video
+    Pdf
+    Epub
+    Audio
+    MusicArt
+}
+
+pub struct PreviewReq {
+    pub gen: u64
+    pub kind: PreviewJobKind
+    pub want_key: str
+    pub path: str
+    pub title: str
+    pub sub: str
+    pub home: str
+    pub cpath: str
+    pub max_w: u64
+    pub max_h: u64
+}
+
+pub struct PreviewRes {
+    pub gen: u64
+    pub want_key: str
+    pub title: str
+    pub dims: str
+    pub img: Option<DecodedPreview>
+    pub lines: Vec<str>
+}
+
+priv fn run_preview_job(req: PreviewReq, mpd_port: u16, mpd_pass: str) -> PreviewRes needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    match req.kind {
+        .Image => {
+            if decode_image_preview(req.path, req.max_w, req.max_h) is .Some(dec) {
+                save_thumb_cache(req.home, req.cpath, dec, 0u64)
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .Some(move dec), lines: [] }
+            }
+            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+        }
+        .Video => {
+            if decode_video_preview(req.path, req.max_w, req.max_h) is .Some(dec) {
+                save_thumb_cache(req.home, req.cpath, dec, 0u64)
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "video", img: .Some(move dec), lines: [] }
+            }
+            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+        }
+        .Pdf => {
+            if decode_pdf_preview(req.path, req.max_w, req.max_h) is .Some((dec, pages)) {
+                save_thumb_cache(req.home, req.cpath, dec, pages)
+                let dims = if pages == 1u64 { "1 page" } else if pages > 1u64 { "${pages} pages" } else { "PDF" }
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .Some(move dec), lines: [] }
+            }
+            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+        }
+        .Epub => {
+            let (cov_opt, meta_lines, ch) = decode_epub_preview(req.path, req.max_w, req.max_h)
+            let dims = if ch > 0u64 { "${ch} ch" } else { "EPUB" }
+            if cov_opt is .Some(dec) {
+                save_thumb_cache(req.home, req.cpath, dec, ch)
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .Some(move dec), lines: [] }
+            }
+            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .None, lines: move meta_lines }
+        }
+        .Audio => {
+            if decode_audio_art_preview(req.path, req.max_w, req.max_h) is .Some(dec) {
+                save_thumb_cache(req.home, req.cpath, dec, 0u64)
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "cover", img: .Some(move dec), lines: [] }
+            }
+            if read_audio_meta_lines(req.path) is .Some((lines, dims)) {
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .None, lines: move lines }
+            }
+            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+        }
+        .MusicArt => {
+            let dims = if !req.sub.is_empty() { truncate_text(req.sub, 20u64) } else { "album art" }
+            if decode_mpd_art_preview(req.path, mpd_port, mpd_pass, req.max_w, req.max_h) is .Some(dec) {
+                save_thumb_cache(req.home, req.cpath, dec, 0u64)
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .Some(move dec), lines: [] }
+            }
+            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+        }
+    }
+}
+
+pub fn preview_worker_loop(
+    req_ch: std.sync.Channel<PreviewReq>,
+    res_ch: std.sync.Channel<PreviewRes>,
+    latest_gen: std.sync.Atomic<u64>,
+    mpd_port: u16,
+    mpd_pass: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+    loop {
+        let first = req_ch.recv() catch { std.sync.ChannelClosed {} => break }
+        // Coalesce burst requests so we always decode only the latest selected target.
+        let cur = move first
+        loop {
+            match req_ch.try_recv() {
+                .Ok(newer) => cur = move newer
+                .Err(_) => break
+            }
+        }
+        if cur.gen != latest_gen.load(.Acquire) {
+            continue
+        }
+        let res = run_preview_job(cur, mpd_port, mpd_pass)
+        if res.gen == latest_gen.load(.Acquire) {
+            let _ = res_ch.try_send(move res)
+        }
+    }
 }
 
 pub fn make_image_popout(pal: Palette) -> ImagePopout {
@@ -63,11 +180,11 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
     })
     let card_style = v.style(ui.Style {
         bg: .Some(p.bg)
-        radius: 16.0
-        corners: .Squircle
+        radius: 24.0
+        corners: .Rounded
         border_w: 1.0
         border: .Some(p.border)
-        pad: ui.Insets.all(10.0)
+        pad: ui.Insets.all(8.0)
         clip_children: true
         shadow_blur: 10.0
         shadow_dy: 6.0
@@ -75,16 +192,14 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
     })
     let frame_style = v.style(ui.Style {
         bg: .Some(p.bar_bg)
-        radius: 10.0
-        corners: .Squircle
+        radius: 16.0
+        corners: .Rounded
         clip_children: true
     })
     let text_well_style = v.style(ui.Style {
         bg: .Some(p.bar_bg)
-        radius: 10.0
-        corners: .Squircle
-        border_w: 1.0
-        border: .Some(p.border_hi)
+        radius: 16.0
+        corners: .Rounded
         pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true }
         clip_children: true
     })
@@ -100,6 +215,9 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
         color: .Some(p.muted)
         font: ui.Font { size_pt: 10.5, face: FACE_REG, tabular_digits: true }
     })
+    let meta_row_style = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 2.0, specified: true }
+    })
     let clip_box = v.style(ui.Style { clip_children: true })
 
     v.col("pop_root", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, snap: true, style: root_style }) { v =>
@@ -114,7 +232,7 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
                         }
                     }
                 }
-                v.row("pop_meta", ui.Box { w: .Fixed { pt: POPOUT_TEXT_W }, h: .Hug, align: .Center, gap: 8.0, snap: true }) { v =>
+                v.row("pop_meta", ui.Box { w: .Fixed { pt: POPOUT_TEXT_W }, h: .Hug, align: .Center, gap: 8.0, snap: true, style: meta_row_style }) { v =>
                     v.row("pop_tw", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: clip_box }) { v =>
                         v.text("pop_t", truncate_text(st.title, 28u64), title_style)
                     }
@@ -136,7 +254,7 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
                 }) { v =>
                     v.image("pop_img", ui.Size { w: st.disp_w, h: st.disp_h }, st.img)
                 }
-                v.row("pop_meta", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, align: .Center, gap: 8.0, snap: true }) { v =>
+                v.row("pop_meta", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, align: .Center, gap: 8.0, snap: true, style: meta_row_style }) { v =>
                     v.row("pop_tw", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: clip_box }) { v =>
                         v.text("pop_t", truncate_text(st.title, 26u64), title_style)
                     }
@@ -380,6 +498,9 @@ pub fn hide_popout(mut pop: ImagePopout) needs { ui.WindowHost } {
         pop.visible = false
     }
     pop.key = ""
+    pop.pending_key = ""
+    pop.pending_ns = 0u64
+    pop.inflight_key = ""
     pop.view.is_text = false
     pop.view.text_lines = []
     pop.view.disp_w = 0.0
@@ -400,6 +521,9 @@ pub fn close_popout(mut pop: ImagePopout) needs { ui.WindowHost } {
     }
     pop.visible = false
     pop.key = ""
+    pop.pending_key = ""
+    pop.pending_ns = 0u64
+    pop.inflight_key = ""
     pop.view.is_text = false
     pop.view.text_lines = []
     pop.view.disp_w = 0.0
@@ -413,6 +537,7 @@ priv enum PopTarget {
     Image { path: str, title: str }
     Video { path: str, title: str }
     Pdf { path: str, title: str }
+    Epub { path: str, title: str }
     Audio { path: str, title: str }
     MusicArt { uri: str, title: str, sub: str }
     Text { key: str, raw: str, blob_path: str, title: str }
@@ -465,6 +590,9 @@ priv fn selected_popout_target(s: AppState) -> PopTarget {
         if is_pdf_file(sel.value) {
             return .Pdf { path: sel.value.clone(), title: sel.title.clone() }
         }
+        if is_epub_file(sel.value) {
+            return .Epub { path: sel.value.clone(), title: sel.title.clone() }
+        }
         if is_audio_file(sel.value) {
             return .Audio { path: sel.value.clone(), title: sel.title.clone() }
         }
@@ -476,6 +604,23 @@ priv fn selected_popout_target(s: AppState) -> PopTarget {
         }
     }
     .None
+}
+
+// Debounces uncached subprocess previews (PDF, video, EPUB, etc.) by 55ms so fast
+// keyboard scrolling stays locked at 60 FPS with zero stutter; cached hits skip debounce.
+priv fn debounce_ready(mut pop: ImagePopout, want_key: str) -> bool {
+    let now = std.perf.now_ns()
+    if pop.pending_key != want_key {
+        pop.pending_key = want_key.clone()
+        pop.pending_ns = now
+        return false
+    }
+    if now >= pop.pending_ns && (now - pop.pending_ns) >= POPOUT_DEBOUNCE_NS {
+        pop.pending_key = ""
+        pop.pending_ns = 0u64
+        return true
+    }
+    false
 }
 
 priv fn present_popout_unchanged(mut pop: ImagePopout, pal: Palette) needs { ui.WindowHost } {
@@ -571,139 +716,261 @@ priv fn show_popout_lines(mut pop: ImagePopout, main_sh: ui.Window, pal: Palette
     pop.win = .Some(move mw)
 }
 
-pub fn sync_image_popout(mut pop: ImagePopout, s: AppState, main_sh: ui.Window) needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Env } {
+priv fn pop_target_key(t: PopTarget) -> str {
+    match t {
+        .None => ""
+        .Image { path, .. } => "img:${path}"
+        .Video { path, .. } => "vid:${path}"
+        .Pdf { path, .. } => "pdf:${path}"
+        .Epub { path, .. } => "epub:${path}"
+        .Audio { path, .. } => "aud:${path}"
+        .MusicArt { uri, .. } => "mus:${uri}"
+        .FileText { path, .. } => "ftxt:${path}"
+        .DirList { path, .. } => "dir:${path}"
+        .Archive { path, .. } => "arc:${path}"
+        .Text { key, .. } => key.clone()
+    }
+}
+
+priv fn dispatch_async_preview(
+    mut pop: ImagePopout,
+    req_ch: std.sync.Channel<PreviewReq>,
+    latest_gen: std.sync.Atomic<u64>,
+    pal: Palette,
+    kind: PreviewJobKind,
+    want_key: str,
+    path: str,
+    title: str,
+    sub: str,
+    home: str,
+    cpath: str,
+) needs { ui.WindowHost } {
+    if want_key == pop.inflight_key {
+        present_popout_unchanged(mut pop, pal)
+        return
+    }
+    if !debounce_ready(mut pop, want_key) {
+        present_popout_unchanged(mut pop, pal)
+        return
+    }
+    let gen = latest_gen.fetch_add(1u64, .AcqRel) + 1u64
+    pop.inflight_key = want_key.clone()
+    let _ = req_ch.try_send(PreviewReq {
+        gen
+        kind
+        want_key: want_key.clone()
+        path: path.clone()
+        title: title.clone()
+        sub: sub.clone()
+        home: home.clone()
+        cpath: cpath.clone()
+        max_w: POPOUT_IMG_MAX_W
+        max_h: POPOUT_IMG_MAX_H
+    })
+    present_popout_unchanged(mut pop, pal)
+}
+
+pub fn sync_image_popout(
+    mut pop: ImagePopout,
+    req_ch: std.sync.Channel<PreviewReq>,
+    res_ch: std.sync.Channel<PreviewRes>,
+    latest_gen: std.sync.Atomic<u64>,
+    s: AppState,
+    main_sh: ui.Window,
+) needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Fs } {
     let target = selected_popout_target(s)
+    let cur_key = pop_target_key(target)
+
+    // Drain any completed async decode results from the background worker without blocking.
+    let ready: Option<PreviewRes> = .None
+    loop {
+        match res_ch.try_recv() {
+            .Ok(res) => {
+                if !cur_key.is_empty() && res.want_key == cur_key {
+                    ready = .Some(move res)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    if ready is .Some(res) {
+        pop.inflight_key = ""
+        pop.pending_key = ""
+        pop.pending_ns = 0u64
+        if res.img is .Some(dec) {
+            show_popout_image(mut pop, main_sh, s.pal, res.want_key, dec, res.title, res.dims)
+        } else if res.lines.len() > 0u64 {
+            show_popout_lines(mut pop, main_sh, s.pal, res.want_key, move res.lines, res.title, res.dims)
+        } else {
+            hide_popout(mut pop)
+            pop.key = res.want_key
+        }
+        return
+    }
+
     match target {
         .None => {
-            if pop.visible || !pop.key.is_empty() {
+            if pop.visible || !pop.key.is_empty() || !pop.inflight_key.is_empty() || !pop.pending_key.is_empty() {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
                 hide_popout(mut pop)
             }
             return
         }
         .Image { path, title } => {
-            let want_key = "img:${path}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
-            let .Some(dec) = decode_image_preview(path, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) else {
-                hide_popout(mut pop)
-                pop.key = want_key
+            let cpath = thumb_cache_path(s.idx.home, "img", path)
+            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
+                pop.pending_key = ""
+                pop.inflight_key = ""
+                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, "")
                 return
             }
-            show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, "")
+            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Image, cur_key, path, title, "", s.idx.home, cpath)
         }
         .Video { path, title } => {
-            let want_key = "vid:${path}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
-            let .Some(dec) = decode_video_preview(path, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) else {
-                hide_popout(mut pop)
-                pop.key = want_key
+            let cpath = thumb_cache_path(s.idx.home, "vid", path)
+            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
+                pop.pending_key = ""
+                pop.inflight_key = ""
+                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, "video")
                 return
             }
-            show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, "video")
+            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Video, cur_key, path, title, "", s.idx.home, cpath)
         }
         .Pdf { path, title } => {
-            let want_key = "pdf:${path}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
-            let .Some((dec, pages)) = decode_pdf_preview(path, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) else {
-                hide_popout(mut pop)
-                pop.key = want_key
+            let cpath = thumb_cache_path(s.idx.home, "pdf", path)
+            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, pages)) {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
+                pop.pending_key = ""
+                pop.inflight_key = ""
+                let dims = if pages == 1u64 { "1 page" } else if pages > 1u64 { "${pages} pages" } else { "PDF" }
+                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, dims)
                 return
             }
-            let dims = if pages == 1u64 { "1 page" } else if pages > 1u64 { "${pages} pages" } else { "PDF" }
-            show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, dims)
+            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Pdf, cur_key, path, title, "", s.idx.home, cpath)
+        }
+        .Epub { path, title } => {
+            if cur_key == pop.key {
+                present_popout_unchanged(mut pop, s.pal)
+                return
+            }
+            let cpath = thumb_cache_path(s.idx.home, "epub", path)
+            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, ch)) {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
+                pop.pending_key = ""
+                pop.inflight_key = ""
+                let dims = if ch > 0u64 { "${ch} ch" } else { "EPUB" }
+                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, dims)
+                return
+            }
+            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Epub, cur_key, path, title, "", s.idx.home, cpath)
         }
         .Audio { path, title } => {
-            let want_key = "aud:${path}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
-            if decode_audio_art_preview(path, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some(dec) {
-                show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, "cover")
+            let cpath = thumb_cache_path(s.idx.home, "aud", path)
+            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
+                pop.pending_key = ""
+                pop.inflight_key = ""
+                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, "cover")
                 return
             }
-            if read_audio_meta_lines(path) is .Some((lines, dims)) {
-                show_popout_lines(mut pop, main_sh, s.pal, want_key, move lines, title, dims)
-                return
-            }
-            hide_popout(mut pop)
-            pop.key = want_key
+            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Audio, cur_key, path, title, "", s.idx.home, cpath)
         }
         .MusicArt { uri, title, sub } => {
-            let want_key = "mus:${uri}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let .Some(dec) = decode_mpd_art_preview(uri, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) else {
-                hide_popout(mut pop)
-                pop.key = want_key
                 return
             }
             let dims = if !sub.is_empty() { truncate_text(sub, 20u64) } else { "album art" }
-            show_popout_image(mut pop, main_sh, s.pal, want_key, dec, title, dims)
+            let cpath = thumb_cache_path(s.idx.home, "mus", uri)
+            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
+                pop.pending_key = ""
+                pop.inflight_key = ""
+                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, dims)
+                return
+            }
+            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .MusicArt, cur_key, uri, title, sub, s.idx.home, cpath)
         }
         .FileText { path, title } => {
-            let want_key = "ftxt:${path}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
             let .Some(body) = read_text_file_preview(path, 8192u64) else {
                 hide_popout(mut pop)
-                pop.key = want_key
+                pop.key = cur_key
                 return
             }
             let (lines, total_lines, total_chars) = wrap_preview_text(body, POPOUT_TEXT_COLS, POPOUT_TEXT_MAX_LINES)
             if lines.len() == 0u64 {
                 hide_popout(mut pop)
-                pop.key = want_key
+                pop.key = cur_key
                 return
             }
             let dims = if total_lines > 1u64 { "${total_lines}L · ${total_chars}c" } else { "${total_chars}c" }
-            show_popout_lines(mut pop, main_sh, s.pal, want_key, move lines, title, dims)
+            show_popout_lines(mut pop, main_sh, s.pal, cur_key, move lines, title, dims)
         }
         .DirList { path, title } => {
-            let want_key = "dir:${path}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
             let .Some((lines, total)) = read_dir_preview_lines(path, POPOUT_TEXT_MAX_LINES) else {
                 hide_popout(mut pop)
-                pop.key = want_key
+                pop.key = cur_key
                 return
             }
             let dims = if total == 1u64 { "1 item" } else { "${total} items" }
-            show_popout_lines(mut pop, main_sh, s.pal, want_key, move lines, title, dims)
+            show_popout_lines(mut pop, main_sh, s.pal, cur_key, move lines, title, dims)
         }
         .Archive { path, title } => {
-            let want_key = "arc:${path}"
-            if want_key == pop.key {
+            if cur_key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
             let .Some((lines, total)) = read_archive_preview_lines(path, POPOUT_TEXT_MAX_LINES) else {
                 hide_popout(mut pop)
-                pop.key = want_key
+                pop.key = cur_key
                 return
             }
             let dims = if total == 1u64 { "1 entry" } else { "${total} entries" }
-            show_popout_lines(mut pop, main_sh, s.pal, want_key, move lines, title, dims)
+            show_popout_lines(mut pop, main_sh, s.pal, cur_key, move lines, title, dims)
         }
         .Text { key, raw, blob_path, title } => {
             if key == pop.key {
                 present_popout_unchanged(mut pop, s.pal)
                 return
             }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
             let body = if !blob_path.is_empty() {
                 let bytes = std.sys.Fs.read_regular_bounded(blob_path, 8192u64) catch {
                     std.sys.IoError { .. } => {

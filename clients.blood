@@ -415,7 +415,19 @@ priv fn push_mpd_track(
     } else {
         dur
     }
-    let hay = "${title} ${artist} ${album_raw} ${uri}"
+    let hay = if !title_raw.is_empty() {
+        if !album_raw.is_empty() {
+            "${title} ${artist} ${album_raw}"
+        } else if !artist.is_empty() {
+            "${title} ${artist}"
+        } else {
+            title.clone()
+        }
+    } else if !artist.is_empty() {
+        "${title} ${artist} ${uri}"
+    } else {
+        "${title} ${uri}"
+    }
     let extra = if !artist_raw.is_empty() { artist_raw.clone() } else { artist.clone() }
     out.push(make_entry(.Music, move title, move sub, uri.clone(), move extra, hay, false, 0u64, false))
 }
@@ -693,6 +705,71 @@ priv fn mpd_fetch_binary_cmd(fd: std.os.Fd, verb: str, esc_uri: str) -> Option<V
 
     if out.len() == 0u64 { return .None }
     .Some(move out)
+}
+
+pub fn mpd_tcp_endpoint() -> (u16, str) needs { std.sys.Env } {
+    let host_raw = std.sys.Env.var("MPD_HOST") ?? ""
+    let port_raw = std.sys.Env.var("MPD_PORT") ?? ""
+    let port: u16 = 6600u16
+    if !port_raw.trim().is_empty() {
+        let p = std.num.parse_u64(port_raw.trim()) catch {
+            std.Malformed { .. } => 6600u64
+            std.Overflow { .. } => 6600u64
+        }
+        if p > 0u64 && p <= 65535u64 { port = p.to_u16() }
+    }
+    let password = ""
+    let host = host_raw.trim().clone()
+    let at = host.find("@") catch { NotFound {} => host.len() }
+    if at < host.len() {
+        password = host[0..at].clone()
+    }
+    (port, password)
+}
+
+priv fn mpd_connect_tcp(port: u16, password: str) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let .Some(fd) = tcp_connect_local(port, 250u64) else { return .None }
+    let greet = std.bytes.Bytes.with_capacity(128u64)
+    let got_line = false
+    for _i in 0..8u64 {
+        let n = std.sys.Net.recv_upto(fd, mut greet, 256u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        if find_bytes_from(greet.view_of(), b"\n", 0u64) is .Some(_) {
+            got_line = true
+            break
+        }
+    }
+    let gstr = greet.to_str() catch { std.Malformed { .. } => "" }
+    if !got_line || !gstr.starts_with("OK MPD") {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    if !password.is_empty() {
+        let pw_cmd = "password \"${mpd_escape(password)}\""
+        if mpd_send_cmd(fd, pw_cmd) is .None {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    .Some(move fd)
+}
+
+// Fetches cover art bytes directly from MPD over loopback TCP (`readpicture` then `albumart`).
+// Uses only shareable `std.sys.Net` so it runs safely on background `PoolTasks` workers.
+pub fn mpd_fetch_cover_art_tcp(uri: str, port: u16, password: str) -> Option<Vec<u8>> needs { std.sys.Net } {
+    if uri.is_empty() || port == 0u16 { return .None }
+    let .Some(fd) = mpd_connect_tcp(port, password) else { return .None }
+    let esc = mpd_escape(uri)
+    let embedded = mpd_fetch_binary_cmd(fd, "readpicture", esc)
+    if embedded is .Some(bytes) {
+        std.sys.Net.close_quiet(move fd)
+        return .Some(move bytes)
+    }
+    let folder = mpd_fetch_binary_cmd(fd, "albumart", esc)
+    std.sys.Net.close_quiet(move fd)
+    folder
 }
 
 // Fetches cover art bytes directly from MPD over loopback TCP (`readpicture` then `albumart`).

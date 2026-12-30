@@ -74,7 +74,13 @@ pub fn detect_mode(raw: str) -> (QueryMode, str) {
     if trimmed.starts_with("?") {
         return (.Ophelia, trimmed[1..trimmed.len()].trim().clone())
     }
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("/") {
+    if trimmed == "~" || trimmed == "~/" {
+        return (.Files, "")
+    }
+    if trimmed.starts_with("~/") {
+        return (.Files, trimmed[2..trimmed.len()].trim().clone())
+    }
+    if trimmed.starts_with("/") {
         return (.PathBrowse, trimmed.clone())
     }
     let low = std.text.ascii_lower_str(raw)
@@ -91,14 +97,22 @@ pub fn detect_mode(raw: str) -> (QueryMode, str) {
 }
 
 // Resolves the effective `(QueryMode, term)` combining an explicit Ctrl-chord scope lock
-// with optional inline query prefixes when in Unified (or PathBrowse inside Files).
+// with optional inline query prefixes when in Unified (or absolute `/...` paths inside Files).
 pub fn resolve_mode(scope: QueryMode, raw: str) -> (QueryMode, str) {
     if scope is .Unified {
         return detect_mode(raw)
     }
     let trimmed = raw.trim()
-    if scope is .Files && (trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("/")) {
-        return (.PathBrowse, trimmed.clone())
+    if scope is .Files {
+        if trimmed.starts_with("/") {
+            return (.PathBrowse, trimmed.clone())
+        }
+        if trimmed == "~" || trimmed == "~/" {
+            return (.Files, "")
+        }
+        if trimmed.starts_with("~/") {
+            return (.Files, trimmed[2..trimmed.len()].trim().clone())
+        }
     }
     (scope, trimmed.clone())
 }
@@ -208,11 +222,11 @@ pub fn pad3(n: u64) -> str {
 
 pub fn places_home(home: str) -> Vec<Entry> {
     if home.is_empty() { return [] }
-    let names: [str; 7] = ["Downloads", "Documents", "Projects", "Pictures", "Videos", ".config", "~"]
+    let names: [str; 6] = ["Downloads", "Documents", "Projects", "Pictures", "Videos", ".config"]
     let out: Vec<Entry> = []
     for nm in names {
-        let full = if nm == "~" { home.clone() } else { "${home}/${nm}" }
-        let label = if nm == "~" { "Home" } else { nm.clone() }
+        let full = "${home}/${nm}"
+        let label = nm.clone()
         let sub = tilde_path(full, home)
         out.push(make_entry(.Dir, move label, move sub, move full, home.clone(), nm, true, 1u64, nm == ".config"))
     }
@@ -268,7 +282,54 @@ priv fn bytes_starts_ci_low(hay: [u8], low_needle: str) -> bool {
     true
 }
 
+priv fn bytes_contains_ci_low(hay: [u8], low_needle: str) -> bool {
+    let nlen = low_needle.len()
+    if nlen == 0u64 { return true }
+    if hay.len() < nlen { return false }
+    let first = low_needle.byte(0u64)
+    let limit = hay.len() - nlen
+    for i in 0..(limit + 1u64) {
+        if ascii_low_byte(hay[i]) != first { continue }
+        let ok = true
+        for j in 1..nlen {
+            if ascii_low_byte(hay[i + j]) != low_needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn bytes_starts_with_bytes(hay: [u8], pref: [u8]) -> bool {
+    if hay.len() < pref.len() { return false }
+    for i in 0..pref.len() {
+        if hay[i] != pref[i] { return false }
+    }
+    true
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 47u8 || b == 46u8 || b == 58u8 || b == 40u8 || b == 91u8
+}
+
+priv fn contains_word_boundary(hay_low: str, needle_low: str) -> bool {
+    if needle_low.is_empty() || hay_low.len() < needle_low.len() { return false }
+    let pos: u64 = 0u64
+    while pos + needle_low.len() <= hay_low.len() {
+        let hit = hay_low.find_from(needle_low, pos) catch { NotFound {} => return false }
+        if hit == 0u64 || is_word_sep(hay_low.byte(hit - 1u64)) {
+            return true
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
 // Zero-alloc broot-inspired scorer directly over a packed `FileRec` inside `file_arena`.
+// Supports optional `root_prefix_len` so focusing any directory scopes broot recursive
+// fuzzy search cleanly to that subtree without switching to a flat directory browser.
 priv fn score_file_rec(
     mut m: fuzzy.Matcher,
     needle_bytes: [u8],
@@ -278,18 +339,20 @@ priv fn score_file_rec(
     last_seg_bytes: [u8],
     last_seg_low: str,
     wants_hidden: bool,
+    root_prefix_len: u64,
+    root_depth: u64,
     arena: [u8],
     r: FileRec,
     kind_bonus: i64,
 ) -> Option<i64> {
     let off = r.off.to_u64()
     let end = off + r.len.to_u64()
-    if end > arena.len() { return .None }
-    let hay_slice = arena[off..end]
+    if end > arena.len() || off + root_prefix_len >= end { return .None }
+    let hay_slice = arena[(off + root_prefix_len)..end]
     let n_off = off + r.name_off.to_u64()
-    let title_slice = if n_off <= end { arena[n_off..end] } else { hay_slice }
+    let title_slice = if n_off >= off + root_prefix_len && n_off <= end { arena[n_off..end] } else { hay_slice }
     let stem_end = n_off + r.stem_len.to_u64()
-    let stem_slice = if stem_end <= end { arena[n_off..stem_end] } else { title_slice }
+    let stem_slice = if n_off >= off + root_prefix_len && stem_end <= end { arena[n_off..stem_end] } else { title_slice }
 
     let base: i64 = 0i64
     let bonus: i64 = kind_bonus
@@ -310,7 +373,9 @@ priv fn score_file_rec(
                 } else if bytes_eq_ci_low(stem_slice, tok.low) {
                     bonus += 420i64
                 } else if bytes_starts_ci_low(title_slice, tok.low) {
-                    bonus += 180i64
+                    bonus += 220i64
+                } else if bytes_contains_ci_low(title_slice, tok.low) {
+                    bonus += 140i64
                 }
                 if ti == last_idx {
                     bonus += 160i64
@@ -332,6 +397,8 @@ priv fn score_file_rec(
                     bonus += 620i64
                 } else if bytes_starts_ci_low(title_slice, last_seg_low) {
                     bonus += 280i64
+                } else if bytes_contains_ci_low(title_slice, last_seg_low) {
+                    bonus += 180i64
                 }
             } else {
                 bonus -= 180i64
@@ -347,7 +414,9 @@ priv fn score_file_rec(
             } else if bytes_eq_ci_low(stem_slice, needle_low) {
                 bonus += 950i64
             } else if bytes_starts_ci_low(title_slice, needle_low) {
-                bonus += 420i64
+                bonus += 460i64
+            } else if bytes_contains_ci_low(title_slice, needle_low) {
+                bonus += 240i64
             }
         } else {
             let .Some(hs) = m.score_only(needle_bytes, hay_slice) else {
@@ -361,7 +430,8 @@ priv fn score_file_rec(
     if file_rec_hidden(r) && !wants_hidden {
         bonus -= 420i64
     }
-    let depth = file_rec_depth(r)
+    let abs_depth = file_rec_depth(r)
+    let depth = if abs_depth > root_depth { abs_depth - root_depth } else { 0u64 }
     if depth > 2u64 {
         let pen = ((depth - 2u64) * 12u64).to_i64()
         bonus -= if pen > 110i64 { 110i64 } else { pen }
@@ -465,27 +535,96 @@ priv fn score_file_entry(
     .Some(base + bonus)
 }
 
-priv fn score_entry(mut m: fuzzy.Matcher, needle_bytes: [u8], needle_low: str, e: Entry, kind_bonus: i64) -> Option<i64> {
-    let title_score = m.score_only(needle_bytes, e.title_bytes.view_of())
-    let hay_score = if title_score is .Some(_) {
-        title_score
+// Multi-token, case-insensitive, substring-prioritized fuzzy scorer for apps, music,
+// windows, tabs, bookmarks, actions, clipboard, and processes.
+priv fn score_entry(
+    mut m: fuzzy.Matcher,
+    needle_bytes: [u8],
+    needle_low: str,
+    tokens: [FileTok],
+    e: Entry,
+    kind_bonus: i64,
+) -> Option<i64> {
+    let base: i64 = 0i64
+    let bonus: i64 = kind_bonus
+
+    if tokens.len() > 1u64 {
+        // Order-independent multi-token AND across `hay` (so `"artist title"` and `"title artist"` both work).
+        let title_hits: u64 = 0u64
+        for ti in 0..tokens.len() {
+            let tok = tokens[ti]
+            let .Some(hs) = m.score_only(tok.bytes.view_of(), e.hay_bytes.view_of()) else {
+                return .None
+            }
+            if m.score_only(tok.bytes.view_of(), e.title_bytes.view_of()) is .Some(ts) {
+                title_hits += 1u64
+                base += ts
+                bonus += 220i64
+                if e.title_low == tok.low {
+                    bonus += 400i64
+                } else if contains_word_boundary(e.title_low, tok.low) {
+                    bonus += 240i64
+                } else if e.title_low.contains(tok.low) {
+                    bonus += 150i64
+                }
+            } else {
+                let is_sub = bytes_contains_ci_low(e.hay_bytes.view_of(), tok.low)
+                if !is_sub && tok.low.len() >= 3u64 && hs < (tok.low.len() * 16u64).to_i64() {
+                    return .None
+                }
+                base += hs
+                if is_sub {
+                    bonus += 120i64
+                }
+            }
+        }
+        if title_hits == 0u64 {
+            bonus -= 180i64
+        }
+        // Full-phrase dominance: exact/prefix/contiguous phrase matches in title crush scattered hits.
+        if e.title_low == needle_low {
+            bonus += 1600i64
+        } else if e.title_low.starts_with(needle_low) {
+            bonus += 900i64
+        } else if contains_word_boundary(e.title_low, needle_low) {
+            bonus += 650i64
+        } else if e.title_low.contains(needle_low) {
+            bonus += 450i64
+        } else if m.score_only(needle_bytes, e.title_bytes.view_of()) is .Some(full_ts) {
+            bonus += full_ts / 2i64 + 180i64
+        }
     } else {
-        m.score_only(needle_bytes, e.hay_bytes.view_of())
+        let title_score = m.score_only(needle_bytes, e.title_bytes.view_of())
+        if title_score is .Some(ts) {
+            base = ts
+            bonus += 260i64
+            if e.title_low == needle_low {
+                bonus += 1400i64
+            } else if (e.kind is .File || e.kind is .Dir) && e.stem_low == needle_low {
+                bonus += 1000i64
+            } else if e.title_low.starts_with(needle_low) {
+                bonus += 650i64
+            } else if contains_word_boundary(e.title_low, needle_low) {
+                bonus += 420i64
+            } else if e.title_low.contains(needle_low) {
+                bonus += 280i64
+            }
+        } else {
+            let .Some(hs) = m.score_only(needle_bytes, e.hay_bytes.view_of()) else {
+                return .None
+            }
+            let is_sub = bytes_contains_ci_low(e.hay_bytes.view_of(), needle_low)
+            if !is_sub && needle_low.len() >= 3u64 && hs < (needle_low.len() * 16u64).to_i64() {
+                return .None
+            }
+            base = hs
+            bonus -= 180i64
+            if is_sub {
+                bonus += 220i64
+            }
+        }
     }
-    let .Some(base) = hay_score else { return .None }
 
-    let bonus = kind_bonus
-    if e.title_low == needle_low {
-        bonus += 1200i64
-    } else if (e.kind is .File || e.kind is .Dir) && e.stem_low == needle_low {
-        bonus += 950i64
-    } else if e.title_low.starts_with(needle_low) {
-        bonus += 420i64
-    }
-
-    if title_score is .None {
-        bonus -= 180i64
-    }
     if e.hidden_path {
         bonus -= 160i64
     }
@@ -529,6 +668,7 @@ priv fn collect_topk(
     frec: Frecency,
     pick_key: str,
     now_sec: i64,
+    term: str,
     needle_bytes: [u8],
     needle_low: str,
     kind_bonus: i64,
@@ -536,10 +676,11 @@ priv fn collect_topk(
     cap: u64,
     mut top: Vec<ScoreRef>,
 ) {
+    let tokens = split_file_tokens(term)
     let has_pick = !pick_key.is_empty()
     for i in 0..entries.len() {
         let e = entries[i]
-        if score_entry(mut m, needle_bytes, needle_low, e, kind_bonus) is .Some(sc0) {
+        if score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), e, kind_bonus) is .Some(sc0) {
             let key = frecency_key(e)
             let fb = frecency_bonus_for_key(frec, key, now_sec)
             let pb = if has_pick && key == pick_key { 500i64 } else { 0i64 }
@@ -605,6 +746,7 @@ priv fn collect_file_recs_topk(
     arena: [u8],
     recs: [FileRec],
     home: str,
+    root_prefix: str,
     frec: Frecency,
     pick_key: str,
     now_sec: i64,
@@ -624,9 +766,21 @@ priv fn collect_file_recs_topk(
     let wants_hidden = term.starts_with(".") || term.contains("/.") || term.contains(" .")
     let has_pick = !pick_key.is_empty()
     let has_frec = frec.items.len() > 0u64
+    let pref_bytes = std.bytes.of_str(root_prefix)
+    let pref_len = pref_bytes.len()
+    let root_depth: u64 = 0u64
+    for bi in 0..pref_len {
+        if pref_bytes[bi] == 47u8 { root_depth += 1u64 }
+    }
 
     for i in 0..recs.len() {
         let r = recs[i]
+        if pref_len > 0u64 {
+            let off = r.off.to_u64()
+            let end = off + r.len.to_u64()
+            if end > arena.len() || end - off <= pref_len { continue }
+            if !bytes_starts_with_bytes(arena[off..end], pref_bytes.view_of()) { continue }
+        }
         if score_file_rec(
             mut m,
             needle_bytes,
@@ -636,6 +790,8 @@ priv fn collect_file_recs_topk(
             last_seg_bytes.view_of(),
             last_seg_low,
             wants_hidden,
+            pref_len,
+            root_depth,
             arena,
             r,
             kind_bonus,
@@ -716,6 +872,19 @@ pub fn rank_scoped(
     now_sec: i64,
     limit: u64,
 ) -> Vec<Entry> {
+    rank_scoped_with_root(mut m, idx, scope, "", raw_query, path_entries, now_sec, limit)
+}
+
+pub fn rank_scoped_with_root(
+    mut m: fuzzy.Matcher,
+    idx: Index,
+    scope: QueryMode,
+    file_root: str,
+    raw_query: str,
+    path_entries: [Entry],
+    now_sec: i64,
+    limit: u64,
+) -> Vec<Entry> {
     let (mode, term) = resolve_mode(scope, raw_query)
     let pick_key = query_pick_key(idx.frecency, std.text.ascii_lower_str(raw_query.trim()))
 
@@ -757,7 +926,7 @@ pub fn rank_scoped(
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 100i64, -100000i64, limit, mut top)
+            collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 100i64, -100000i64, limit, mut top)
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Windows => {
@@ -780,20 +949,44 @@ pub fn rank_scoped(
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_topk(mut m, 0u8, idx.windows.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 240i64, -100000i64, limit, mut top)
+            collect_topk(mut m, 0u8, idx.windows.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 240i64, -100000i64, limit, mut top)
             if !explicit_win {
-                collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 180i64, -100000i64, limit, mut top)
+                collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 180i64, -100000i64, limit, mut top)
             }
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Files => {
+            let outside_home = false
+            let root_prefix = ""
+            if !file_root.is_empty() && file_root != idx.home {
+                let hp = "${idx.home}/"
+                if !idx.home.is_empty() && file_root.starts_with(hp) {
+                    let rel = file_root[hp.len()..file_root.len()]
+                    root_prefix = if rel.ends_with("/") { rel.clone() } else { "${rel}/" }
+                } else {
+                    outside_home = true
+                }
+            }
             if term.is_empty() {
+                if !file_root.is_empty() && file_root != idx.home {
+                    let cap = if path_entries.len() > limit { limit } else { path_entries.len() }
+                    let out: Vec<Entry> = Vec.with_capacity(cap)
+                    for i in 0..cap { out.push(path_entries[i].clone()) }
+                    return out
+                }
                 return places_home(idx.home)
             }
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_file_recs_topk(mut m, 4u8, idx.file_arena.view_of(), idx.files.view_of(), idx.home, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 0i64, -100000i64, limit, mut top)
+            if !outside_home {
+                collect_file_recs_topk(mut m, 4u8, idx.file_arena.view_of(), idx.files.view_of(), idx.home, root_prefix, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 0i64, -100000i64, limit, mut top)
+                if top.len() == 0u64 && path_entries.len() > 0u64 {
+                    collect_files_topk(mut m, 9u8, path_entries, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 0i64, -100000i64, limit, mut top)
+                }
+            } else {
+                collect_files_topk(mut m, 9u8, path_entries, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 0i64, -100000i64, limit, mut top)
+            }
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Bookmarks => {
@@ -809,7 +1002,7 @@ pub fn rank_scoped(
             let nl = std.text.ascii_lower_str(term)
             let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
             let top: Vec<ScoreRef> = Vec.with_capacity(rem)
-            collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 120i64, -100000i64, rem, mut top)
+            collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 120i64, -100000i64, rem, mut top)
             let ranked = materialize_refs(top.view_of(), idx, path_entries)
             for r in ranked { out.push(r.clone()) }
             return out
@@ -821,7 +1014,7 @@ pub fn rank_scoped(
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_topk(mut m, 1u8, idx.apps.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 200i64, -100000i64, limit, mut top)
+            collect_topk(mut m, 1u8, idx.apps.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 200i64, -100000i64, limit, mut top)
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Music => {
@@ -831,7 +1024,7 @@ pub fn rank_scoped(
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
+            collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Actions => {
@@ -841,7 +1034,7 @@ pub fn rank_scoped(
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 160i64, -100000i64, limit, mut top)
+            collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 160i64, -100000i64, limit, mut top)
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Clipboard => {
@@ -854,7 +1047,7 @@ pub fn rank_scoped(
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_topk(mut m, 7u8, idx.clipboard.view_of(), idx.frecency, "", now_sec, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
+            collect_topk(mut m, 7u8, idx.clipboard.view_of(), idx.frecency, "", now_sec, term, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Processes => {
@@ -867,7 +1060,7 @@ pub fn rank_scoped(
             let nb = std.bytes.of_str(term)
             let nl = std.text.ascii_lower_str(term)
             let top: Vec<ScoreRef> = Vec.with_capacity(limit)
-            collect_topk(mut m, 8u8, idx.processes.view_of(), idx.frecency, "", now_sec, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
+            collect_topk(mut m, 8u8, idx.processes.view_of(), idx.frecency, "", now_sec, term, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
             return materialize_refs(top.view_of(), idx, path_entries)
         }
         .Unified => ()
@@ -902,14 +1095,14 @@ pub fn rank_scoped(
     let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
     let top: Vec<ScoreRef> = Vec.with_capacity(rem)
 
-    collect_topk(mut m, 0u8, idx.windows.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 320i64, 10i64, rem, mut top)
-    collect_topk(mut m, 1u8, idx.apps.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 280i64, 10i64, rem, mut top)
+    collect_topk(mut m, 0u8, idx.windows.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 320i64, 10i64, rem, mut top)
+    collect_topk(mut m, 1u8, idx.apps.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 280i64, 10i64, rem, mut top)
     if term.len() >= 2u64 {
-        collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 220i64, 20i64, rem, mut top)
-        collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 180i64, 20i64, rem, mut top)
-        collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 160i64, 240i64, rem, mut top)
-        collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, pick_key, now_sec, nb.view_of(), nl, 80i64, 140i64, rem, mut top)
-        collect_file_recs_topk(mut m, 4u8, idx.file_arena.view_of(), idx.files.view_of(), idx.home, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 40i64, 20i64, rem, mut top)
+        collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 220i64, 20i64, rem, mut top)
+        collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 180i64, 20i64, rem, mut top)
+        collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 160i64, 240i64, rem, mut top)
+        collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 80i64, 140i64, rem, mut top)
+        collect_file_recs_topk(mut m, 4u8, idx.file_arena.view_of(), idx.files.view_of(), idx.home, "", idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 40i64, 20i64, rem, mut top)
     }
 
     let ranked = materialize_refs(top.view_of(), idx, path_entries)
@@ -943,6 +1136,8 @@ test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
         files: move f_recs
         music: [
             make_entry(.Music, "salt-wound routine", "11vein · 3:59", "youtube/11vein/salt-wound routine.m4a", "11vein", "salt-wound routine 11vein", false, 0u64, false),
+            make_entry(.Music, "ALL THE TIME", "Artist · 3:12", "music/ALL THE TIME.flac", "Artist", "ALL THE TIME Artist", false, 0u64, false),
+            make_entry(.Music, "A Long Letter To Her Ending This Instant", "Other · 4:01", "music/long.flac", "Other", "A Long Letter To Her Ending This Instant Other", false, 0u64, false),
         ]
         actions: [
             make_entry(.Action, "Wallpaper Picker", "wallpapers", "quickshell -p '/home/waltz/Projects/quickshell' ipc call wallpapers toggle", "background image", "Wallpaper Picker wallpapers background image", false, 0u64, false),
@@ -951,7 +1146,7 @@ test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
             Bang { key: "ytm", name: "YouTube Music", url: "https://music.youtube.com/search?q=%s" },
         ]
     }
-    let m = fuzzy.Matcher.new(.Smart)
+    let m = fuzzy.Matcher.new(.Insensitive)
     let r1 = rank_all(mut m, idx, "ghost", [], 10u64)
     assert r1.len() >= 1u64 && r1[0].title == "Ghostty"
 
@@ -966,6 +1161,12 @@ test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
 
     let r5 = rank_all(mut m, idx, "#salt", [], 10u64)
     assert r5.len() == 1u64 && r5[0].kind is .Music && r5[0].title == "salt-wound routine"
+
+    // Mixed-case / Title Case query matches ALL CAPS track #1 cleanly, and order-independent artist+title works.
+    let r5b = rank_scoped(mut m, idx, .Music, "All the time", [], 0i64, 10u64)
+    assert r5b.len() >= 1u64 && r5b[0].title == "ALL THE TIME"
+    let r5c = rank_scoped(mut m, idx, .Music, "11vein routine", [], 0i64, 10u64)
+    assert r5c.len() == 1u64 && r5c[0].title == "salt-wound routine"
 
     let r6 = rank_all(mut m, idx, "!wall", [], 10u64)
     assert r6.len() == 1u64 && r6[0].kind is .Action && r6[0].title == "Wallpaper Picker"
@@ -1001,7 +1202,7 @@ test "broot-style file search handles slash paths, multi-token AND, dotfiles, an
         file_arena: move f_arena
         files: move f_recs
     }
-    let m = fuzzy.Matcher.new(.Smart)
+    let m = fuzzy.Matcher.new(.Insensitive)
     let r_slash = rank_scoped(mut m, idx, .Files, "alac/def", [], 0i64, 10u64)
     assert r_slash.len() >= 1u64 && r_slash[0].value.ends_with("alacritty/default.nix")
 
@@ -1010,4 +1211,11 @@ test "broot-style file search handles slash paths, multi-token AND, dotfiles, an
 
     let r_rs = rank_all(mut m, idx, "main.rs", [], 10u64)
     assert r_rs.len() >= 1u64 && r_rs[0].kind is .File && r_rs[0].title == "main.rs"
+
+    // Broot subtree focus: entering `Projects/nixos` keeps recursive fuzzy search across nested files
+    // inside that subtree while excluding sibling folders (`Projects/demo`).
+    let r_sub = rank_scoped_with_root(mut m, idx, .Files, "/home/waltz/Projects/nixos", "alac/def", [], 0i64, 10u64)
+    assert r_sub.len() == 1u64 && r_sub[0].value.ends_with("alacritty/default.nix")
+    let r_sub_out = rank_scoped_with_root(mut m, idx, .Files, "/home/waltz/Projects/nixos", "main.rs", [], 0i64, 10u64)
+    assert r_sub_out.len() == 0u64
 }

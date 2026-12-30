@@ -36,7 +36,6 @@ pub enum Msg {
     Move { delta: i64, wrap: bool }
     SetScope { scope: QueryMode, toggle: bool }
     CycleScope { reverse: bool }
-    StartBrowseHome
     ToggleHint
     TogglePin
     Activate { shift: bool, ctrl: bool }
@@ -65,7 +64,7 @@ pub struct AppState {
     pub hint_mode: bool = false
     pub last_j_ns: u64 = 0u64
     pub last_j_pos: u64 = 0u64
-    pub browse_dir: str = ""
+    pub file_root: str = ""
     pub path_dir_cached: str = ""
     pub path_entries: Vec<Entry> = []
     pub orig_hypr: HyprOrigin = HyprOrigin {}
@@ -106,27 +105,26 @@ priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
 }
 
 priv fn is_panel_open(s: AppState) -> bool {
-    !s.query.is_empty() || !(s.scope is .Unified) || !s.browse_dir.is_empty() || s.peek_open
+    !s.query.is_empty() || !(s.scope is .Unified) || !s.file_root.is_empty() || s.peek_open
 }
 
 priv fn recompute(mut s: AppState) needs { std.sys.Fs } {
     let (eff_mode, term) = resolve_mode(s.scope, s.query)
-    if !s.browse_dir.is_empty() {
-        if s.path_dir_cached != s.browse_dir {
-            s.path_entries = list_directory(s.browse_dir, s.idx.home)
-            s.path_dir_cached = s.browse_dir.clone()
-        }
-        let synth = "${s.browse_dir}/${s.query.trim()}"
-        s.results = rank_scoped(mut s.matcher, s.idx, .PathBrowse, synth, s.path_entries.view_of(), s.now_sec, 40u64)
-    } else if eff_mode is .PathBrowse {
+    if eff_mode is .PathBrowse {
         let sp = split_path_query(term, s.idx.home)
         if s.path_dir_cached != sp.dir {
             s.path_entries = list_directory(sp.dir, s.idx.home)
             s.path_dir_cached = sp.dir
         }
-        s.results = rank_scoped(mut s.matcher, s.idx, .PathBrowse, term, s.path_entries.view_of(), s.now_sec, 40u64)
+        s.results = rank_scoped_with_root(mut s.matcher, s.idx, .PathBrowse, "", term, s.path_entries.view_of(), s.now_sec, 40u64)
+    } else if (eff_mode is .Files) && !s.file_root.is_empty() && s.file_root != s.idx.home {
+        if s.path_dir_cached != s.file_root {
+            s.path_entries = list_directory(s.file_root, s.idx.home)
+            s.path_dir_cached = s.file_root.clone()
+        }
+        s.results = rank_scoped_with_root(mut s.matcher, s.idx, .Files, s.file_root, s.query, s.path_entries.view_of(), s.now_sec, 40u64)
     } else {
-        s.results = rank_scoped(mut s.matcher, s.idx, s.scope, s.query, [], s.now_sec, 40u64)
+        s.results = rank_scoped_with_root(mut s.matcher, s.idx, s.scope, "", s.query, [], s.now_sec, 40u64)
     }
     s.selected = 0u64
     s.scroll_off = 0u64
@@ -287,9 +285,9 @@ priv fn entry_icon(e: Entry) -> str {
     }
 }
 
-priv fn section_title(mode: QueryMode, browsing: bool, browse_dir: str, home: str, showing_pins: bool, query_empty: bool) -> str {
-    if browsing {
-        return truncate_text(tilde_path(browse_dir, home), 42u64)
+priv fn section_title(mode: QueryMode, file_root: str, home: str, showing_pins: bool, query_empty: bool) -> str {
+    if (mode is .Files) && !file_root.is_empty() && file_root != home {
+        return truncate_text(tilde_path(file_root, home), 42u64)
     }
     if showing_pins {
         return "Pinned"
@@ -314,10 +312,9 @@ priv fn section_title(mode: QueryMode, browsing: bool, browse_dir: str, home: st
 priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     let p = s.pal
     let (eff_mode, _) = resolve_mode(s.scope, s.query)
-    let browsing = !s.browse_dir.is_empty()
     let panel_open = is_panel_open(s)
-    let showing_pins = panel_open && !browsing && (eff_mode is .Unified) && s.query.is_empty() && s.idx.pins.len() > 0u64
-    let sec_lbl = section_title(eff_mode, browsing, s.browse_dir, s.idx.home, showing_pins, s.query.is_empty())
+    let showing_pins = panel_open && s.file_root.is_empty() && (eff_mode is .Unified) && s.query.is_empty() && s.idx.pins.len() > 0u64
+    let sec_lbl = section_title(eff_mode, s.file_root, s.idx.home, showing_pins, s.query.is_empty())
 
     // Transparent outer wrapper with margin so the card's soft Gaussian drop shadow never clips.
     let root_style = v.style(ui.Style {
@@ -325,28 +322,39 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         pad: ui.Insets { left: SHADOW_X, top: SHADOW_TOP, right: SHADOW_X, bottom: 34.0, specified: true }
     })
 
-    // Single unified squircle matte card (hugs the search input when closed, expands smoothly when open).
-    let shell_style = v.style(ui.Style {
-        bg: .Some(p.bg)
-        radius: 16.0
-        corners: .Squircle
-        border_w: 1.0
-        border: .Some(p.border)
-        pad: ui.Insets.all(10.0)
-        clip_children: true
-        shadow_blur: 10.0
-        shadow_dy: 6.0
-        shadow_alpha: if p.light { 0.14 } else { 0.42 }
-    })
+    // Single floating matte pill when closed (`48px` tall, `Capsule` = exact `24px` circular caps),
+    // unfurling smoothly into a matching `24px`-radius card when results open.
+    let shell_style = if panel_open {
+        v.style(ui.Style {
+            bg: .Some(p.bg)
+            radius: 24.0
+            corners: .Rounded
+            border_w: 1.0
+            border: .Some(p.border)
+            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 8.0, specified: true }
+            clip_children: true
+            shadow_blur: 10.0
+            shadow_dy: 6.0
+            shadow_alpha: if p.light { 0.14 } else { 0.42 }
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.bg)
+            corners: .Capsule
+            border_w: 1.0
+            border: .Some(p.border)
+            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true }
+            clip_children: true
+            shadow_blur: 10.0
+            shadow_dy: 6.0
+            shadow_alpha: if p.light { 0.14 } else { 0.42 }
+        })
+    }
 
-    // Inset rounded search well at the top of the card.
+    // Borderless direct search bar inside the pill (aligned pixel-for-pixel with row icons below).
     let bar_style = v.style(ui.Style {
-        bg: .Some(p.bar_bg)
-        radius: 10.0
-        corners: .Squircle
-        border_w: 1.0
-        border: .Some(p.border_hi)
-        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
     let search_icon = v.style(ui.Style {
@@ -371,26 +379,24 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
 
     // Quiet section label directly above results (e.g. "Pinned", "Windows", "~/Projects").
     let sec_wrap = v.style(ui.Style {
-        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 2.0, specified: true }
+        pad: ui.Insets { left: 12.0, top: 2.0, right: 12.0, bottom: 2.0, specified: true }
     })
     let sec_style = v.style(ui.Style {
         color: .Some(p.muted)
         font: ui.Font { size_pt: 10.5, face: FACE_MED }
     })
 
-    // Clean monochrome elevated pill rows (no left pip bar, no slot-number clutter).
+    // Pill selection highlights matching the floating pill aesthetic (concentric with 24px card).
     let row_sel_style = v.style(ui.Style {
         bg: .Some(p.row_sel)
-        radius: 9.0
-        corners: .Squircle
+        corners: .Capsule
         pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
     let row_idle_style = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(p.surface)
-        radius: 9.0
-        corners: .Squircle
+        corners: .Capsule
         pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
@@ -405,10 +411,7 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     })
     let hint_key_box = v.style(ui.Style {
         bg: .Some(p.bar_bg)
-        radius: 5.0
-        corners: .Squircle
-        border_w: 1.0
-        border: .Some(p.border_hi)
+        corners: .Capsule
     })
     let hint_key_txt = v.style(ui.Style {
         color: .Some(p.accent)
@@ -473,7 +476,6 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 118u32 }, ctrl_shift, Msg.SetScope { scope: .Clipboard, toggle: true }) // physical Ctrl+v (remapped past TextField paste) -> clp
         v.key(ui.KeyIn.Char { ch: 112u32 }, ctrl, Msg.SetScope { scope: .Processes, toggle: true }) // Ctrl+p -> prc
         v.key(ui.KeyIn.Char { ch: 115u32 }, ctrl, Msg.SetScope { scope: .Shell, toggle: true })     // Ctrl+s -> cmd
-        v.key(ui.KeyIn.Char { ch: 103u32 }, ctrl, Msg.StartBrowseHome)                              // Ctrl+g -> ~/
 
         // Homerow Hint Mode: fast `jk` chord or Ctrl+i -> tap a s d f j k l ; (Shift for secondary)
         v.key(ui.KeyIn.Char { ch: 105u32 }, ctrl, Msg.ToggleHint)
@@ -491,16 +493,18 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 99u32 }, ctrl, Msg.CopySelected)    // Ctrl+c
         v.key(ui.KeyIn.Char { ch: 114u32 }, ctrl, Msg.ReloadIndex)    // Ctrl+r
 
-        // Unified floating squircle card
-        v.col("shell", ui.Box { w: .Fill, h: .Hug, gap: 6.0, snap: true, style: shell_style }) { v =>
-            // 1. Clean Inset Search Input Well
-            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, snap: true, style: bar_style }) { v =>
-                v.text("ico", "", search_icon)
+        // Unified floating pill / expanded card
+        v.col("shell", ui.Box { w: .Fill, h: .Hug, gap: 4.0, snap: true, style: shell_style }) { v =>
+            // 1. Borderless Direct Search Bar (aligns icon column with rows below)
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 11.0, snap: true, style: bar_style }) { v =>
+                v.row("sico", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, snap: true }) { v =>
+                    v.text("ico", "", search_icon)
+                }
                 v.field(
                     "search",
                     "",
                     s.query,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: field_style },
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_style },
                     set_query_msg,
                 )
                 if s.query.is_empty() && panel_open {
@@ -544,7 +548,7 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
                             let clean_sub = truncate_text(row_e.subtitle, 24u64)
                             let pinned_row = !showing_pins && is_entry_pinned(s.idx.pins.view_of(), row_e)
 
-                            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 11.0, snap: true, style: r_st }) { v =>
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 11.0, snap: true, style: r_st }) { v =>
                                 v.on_click(Msg.ClickRow { index: i })
                                 if s.hint_mode && vis_idx < 8u64 {
                                     v.row("hk", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, snap: true, style: hint_key_box }) { v =>
@@ -598,16 +602,69 @@ priv fn dismiss_or_quit(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: bool, ctrl: bool) needs { std.sys.Fs } {
+priv fn focus_broot_dir(mut s: AppState, mut cmds: ui.Cmds<Msg>, dir: str) needs { std.sys.Fs } {
+    s.scope = .Files
+    s.file_root = if dir.is_empty() || dir == s.idx.home { "" } else { dir.clone() }
+    s.query = ""
+    s.status_msg = ""
+    s.hint_mode = false
+    recompute(mut s)
+    cmds.focus(search_field_id())
+}
+
+priv fn step_up_broot_dir(mut s: AppState) {
+    if s.file_root.is_empty() { return }
+    if s.file_root == "/" || s.file_root == s.idx.home {
+        s.file_root = ""
+        return
+    }
+    let up = parent_of(s.file_root)
+    s.file_root = if up == s.idx.home || up.is_empty() { "" } else { up }
+}
+
+priv fn kill_and_remove_process(mut s: AppState, pid: str, force: bool) needs { std.sys.Fs, std.sys.Process } {
+    kill_process(pid, force)
+    let prev_sel = s.selected
+    let keep: Vec<Entry> = []
+    for pr in s.idx.processes {
+        if pr.value != pid { keep.push(pr.clone()) }
+    }
+    s.idx.processes = move keep
+    s.status_msg = if force { "sigkill" } else { "killed" }
+    recompute(mut s)
+    if s.results.len() > 0u64 {
+        s.selected = if prev_sel < s.results.len() { prev_sel } else { s.results.len() - 1u64 }
+        clamp_scroll(mut s)
+    } else {
+        s.hint_mode = false
+    }
+}
+
+priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: bool, ctrl: bool, from_hint: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Clock } {
     if !is_panel_open(s) || index >= s.results.len() { return }
     let e = s.results[index]
     s.last_j_ns = 0u64
     if e.kind is .Dir && !shift && !ctrl {
-        s.browse_dir = e.value.clone()
-        s.query = ""
-        s.status_msg = ""
-        s.hint_mode = false
-        recompute(mut s)
+        // Broot dynamic: entering a directory focuses recursive fuzzy search on that subtree.
+        let dir = e.value.clone()
+        focus_broot_dir(mut s, mut cmds, dir)
+    } else if e.kind is .Music && (shift || ctrl) {
+        // Queueing tracks (Shift+Enter = next, Ctrl+Enter = append) keeps the launcher open.
+        let ts = now_epoch_sec()
+        frecency_record(mut s.idx.frecency, e, ts)
+        save_frecency(s.idx.home, s.idx.frecency)
+        activate_entry(e, shift, ctrl, s.idx)
+        s.status_msg = if ctrl { "queued" } else { "queued next" }
+        s.hint_mode = from_hint && s.results.len() > 0u64
+        cmds.focus(search_field_id())
+    } else if e.kind is .Process {
+        // Killing a process (Enter = SIGTERM, Shift+Enter = SIGKILL) removes it inline
+        // without closing the launcher or dropping out of hint mode.
+        let pid = e.value.clone()
+        kill_and_remove_process(mut s, pid, shift)
+        if from_hint && s.results.len() > 0u64 {
+            s.hint_mode = true
+        }
         cmds.focus(search_field_id())
     } else {
         // Keep the live-previewed window/tab when committing an activation.
@@ -622,7 +679,7 @@ priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: 
     }
 }
 
-priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
+priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     match msg {
         .FocusSearch => {
             cmds.focus(search_field_id())
@@ -647,7 +704,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     .Some(false) => {
                         save_pins(s.idx.home, s.idx.pins.view_of())
                         s.status_msg = "unpinned"
-                        if (s.scope is .Unified) && s.query.is_empty() && s.browse_dir.is_empty() {
+                        if (s.scope is .Unified) && s.query.is_empty() && s.file_root.is_empty() {
                             let prev_sel = s.selected
                             recompute(mut s)
                             if s.results.len() > 0u64 {
@@ -670,7 +727,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 s.last_j_ns = 0u64
                 if find_inserted_at(s.query, value) is .Some((_, b)) {
                     if parse_hint_byte(b) is .Some((slot, is_shift)) {
-                        activate_at(mut s, mut cmds, s.scroll_off + slot, is_shift, false)
+                        activate_at(mut s, mut cmds, s.scroll_off + slot, is_shift, false, true)
                     }
                 }
                 return move cmds
@@ -685,7 +742,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     s.last_j_ns = 0u64
                     s.query = stripped
                     s.status_msg = ""
-                    if s.query.is_empty() && (s.scope is .Unified) && s.browse_dir.is_empty() {
+                    if s.query.is_empty() && (s.scope is .Unified) && s.file_root.is_empty() {
                         s.peek_open = true
                     }
                     recompute(mut s)
@@ -703,13 +760,14 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             }
             s.query = value.clone()
             s.status_msg = ""
-            if s.query.is_empty() && (s.scope is .Unified) && s.browse_dir.is_empty() {
+            if s.query.is_empty() && (s.scope is .Unified) && s.file_root.is_empty() {
                 s.peek_open = false
             }
             recompute(mut s)
         }
         .Move { delta, wrap } => {
             s.last_j_ns = 0u64
+            s.status_msg = ""
             if !is_panel_open(s) {
                 if delta > 0i64 {
                     s.peek_open = true
@@ -734,7 +792,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .SetScope { scope, toggle } => {
             s.last_j_ns = 0u64
             s.hint_mode = false
-            s.browse_dir = ""
+            s.file_root = ""
             s.status_msg = ""
             if toggle && s.scope == scope {
                 s.scope = .Unified
@@ -749,54 +807,30 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .CycleScope { reverse } => {
             s.last_j_ns = 0u64
             s.hint_mode = false
-            s.browse_dir = ""
+            s.file_root = ""
             s.status_msg = ""
             s.scope = cycle_scope(s.scope, reverse)
             if s.scope is .Unified { s.peek_open = false }
             recompute(mut s)
             cmds.focus(search_field_id())
         }
-        .StartBrowseHome => {
-            s.last_j_ns = 0u64
-            s.hint_mode = false
-            if !s.idx.home.is_empty() {
-                s.browse_dir = s.idx.home.clone()
-                s.scope = .Files
-                s.query = ""
-                s.status_msg = ""
-                recompute(mut s)
-                cmds.focus(search_field_id())
-            }
-        }
         .DrillIn => {
             s.last_j_ns = 0u64
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
                 if e.kind is .Dir {
-                    s.browse_dir = e.value.clone()
-                    s.query = ""
-                    s.status_msg = ""
-                    s.hint_mode = false
-                    recompute(mut s)
-                    cmds.focus(search_field_id())
+                    let dir = e.value.clone()
+                    focus_broot_dir(mut s, mut cmds, dir)
                 } else if e.kind is .File {
-                    s.browse_dir = parent_of(e.value)
-                    s.query = ""
-                    s.status_msg = ""
-                    s.hint_mode = false
-                    recompute(mut s)
-                    cmds.focus(search_field_id())
+                    let dir = parent_of(e.value)
+                    focus_broot_dir(mut s, mut cmds, dir)
                 }
             }
         }
         .StepUp => {
             s.last_j_ns = 0u64
-            if !s.browse_dir.is_empty() {
-                if s.browse_dir == "/" {
-                    s.browse_dir = ""
-                } else {
-                    s.browse_dir = parent_of(s.browse_dir)
-                }
+            if !s.file_root.is_empty() {
+                step_up_broot_dir(mut s)
                 s.query = ""
                 s.status_msg = ""
                 s.hint_mode = false
@@ -807,12 +841,8 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .BackspaceEmpty => {
             s.last_j_ns = 0u64
             s.hint_mode = false
-            if !s.browse_dir.is_empty() {
-                if s.browse_dir == "/" || s.browse_dir == s.idx.home {
-                    s.browse_dir = ""
-                } else {
-                    s.browse_dir = parent_of(s.browse_dir)
-                }
+            if !s.file_root.is_empty() {
+                step_up_broot_dir(mut s)
                 recompute(mut s)
                 cmds.focus(search_field_id())
             } else if !(s.scope is .Unified) {
@@ -829,11 +859,11 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.hint_mode = false
             if !s.query.is_empty() {
                 s.query = ""
-                if (s.scope is .Unified) && s.browse_dir.is_empty() {
+                if (s.scope is .Unified) && s.file_root.is_empty() {
                     s.peek_open = false
                 }
-            } else if !s.browse_dir.is_empty() {
-                s.browse_dir = ""
+            } else if !s.file_root.is_empty() {
+                s.file_root = ""
             } else {
                 s.scope = .Unified
                 s.peek_open = false
@@ -846,6 +876,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.last_j_ns = 0u64
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
+                let prev_sel = s.selected
                 if e.kind is .Tab {
                     close_helium_tab(s.idx.cdp_port, e.value)
                     if s.orig_tab_id == e.value { s.orig_tab_id = "" }
@@ -857,6 +888,10 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     s.idx.tabs = move keep
                     s.status_msg = "closed"
                     recompute(mut s)
+                    if s.results.len() > 0u64 {
+                        s.selected = if prev_sel < s.results.len() { prev_sel } else { s.results.len() - 1u64 }
+                        clamp_scroll(mut s)
+                    }
                 } else if e.kind is .Window {
                     close_hypr_window(e.value)
                     if s.orig_hypr.win_addr == e.value { s.orig_hypr.win_addr = "" }
@@ -868,15 +903,13 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                     s.idx.windows = move keep
                     s.status_msg = "closed"
                     recompute(mut s)
-                } else if e.kind is .Process {
-                    kill_process(e.value, false)
-                    let keep: Vec<Entry> = []
-                    for pr in s.idx.processes {
-                        if pr.value != e.value { keep.push(pr.clone()) }
+                    if s.results.len() > 0u64 {
+                        s.selected = if prev_sel < s.results.len() { prev_sel } else { s.results.len() - 1u64 }
+                        clamp_scroll(mut s)
                     }
-                    s.idx.processes = move keep
-                    s.status_msg = "killed"
-                    recompute(mut s)
+                } else if e.kind is .Process {
+                    let pid = e.value.clone()
+                    kill_and_remove_process(mut s, pid, false)
                 }
                 if s.results.len() == 0u64 {
                     s.hint_mode = false
@@ -949,10 +982,10 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             recompute(mut s)
         }
         .ClickRow { index } => {
-            activate_at(mut s, mut cmds, index, false, false)
+            activate_at(mut s, mut cmds, index, false, false, false)
         }
         .Activate { shift, ctrl } => {
-            activate_at(mut s, mut cmds, s.selected, shift, ctrl)
+            activate_at(mut s, mut cmds, s.selected, shift, ctrl, false)
         }
         .Quit => {
             s.last_j_ns = 0u64
@@ -1059,7 +1092,7 @@ priv fn step_and_present(mut sh: ui.Window, mut scene: ui.Scene<Msg>, state: App
     }
 }
 
-priv fn focus_search_and_present(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut state: AppState) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
+priv fn focus_search_and_present(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut state: AppState) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     step_and_present(mut sh, mut scene, state)
     ui.dispatch_with(mut scene, mut state, Msg.FocusSearch, draw_launcher, on_msg)
     step_and_present(mut sh, mut scene, state)
@@ -1083,14 +1116,14 @@ priv fn execute_chosen(mut state: AppState, chosen: Entry, raw_query: str, shift
 
 // ── Standalone One-Shot Mode (`hemorrhagic`) ─────────────────────────────────
 
-priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
+priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
     let home = std.sys.Env.var("HOME") ?? ""
     let pal = load_palette(home)
     let idx = build_index()
     let (wins, orig_hypr) = fetch_hypr_windows_with_origin()
     idx.windows = move wins
     let orig_tab_id = if idx.tabs.len() > 0u64 { idx.tabs[0].value.clone() } else { "" }
-    let matcher = fuzzy.Matcher.new(.Smart)
+    let matcher = fuzzy.Matcher.new(.Insensitive)
     let state = AppState {
         pal
         idx
@@ -1127,35 +1160,50 @@ priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
     let text = ui.OutlineText {}
 
-    loop {
-        if state.quit_requested || scene.quit || !sh.is_open() { break }
-        let n = {
-            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
-            sh.poll_window(16u64, mut into, mut scene, text)
-        }
-        let alive = true
-        for i in 0..n {
-            let ev = remap_paste_chord(ev_buf.get(i))
-            if !sh.route_event_with(ev, mut scene, mut state, draw_launcher, on_msg) {
-                alive = false
-                break
-            }
-        }
-        if !alive || state.quit_requested || scene.quit { break }
-        sync_live_preview(mut state)
-        sync_visible_icons(mut state, mut sh, mut scene)
-        sync_image_popout(mut pop, state, sh)
-        step_and_present(mut sh, mut scene, state)
-    }
+    let (mpd_port, mpd_pass) = mpd_tcp_endpoint()
+    let req_ch = std.sync.Channel.unbounded<PreviewReq>()
+    let res_ch = std.sync.Channel.unbounded<PreviewRes>()
+    let latest_gen = std.sync.Atomic.new(0u64)
 
-    release_icon_cache(mut state, mut sh)
-    close_popout(mut pop)
-    sh.close()
-    if state.should_exec is .Some(chosen) {
-        execute_chosen(mut state, chosen, state.exec_query, state.exec_shift, state.exec_ctrl)
-    } else if state.did_preview_win || state.did_preview_tab {
-        revert_live_preview(mut state)
+    scope {
+        let bg = fork {
+            preview_worker_loop(req_ch, res_ch, latest_gen, mpd_port, mpd_pass)
+        }
+        loop {
+            if state.quit_requested || scene.quit || !sh.is_open() { break }
+            let n = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                sh.poll_window(16u64, mut into, mut scene, text)
+            }
+            let alive = true
+            for i in 0..n {
+                let ev = remap_paste_chord(ev_buf.get(i))
+                if !sh.route_event_with(ev, mut scene, mut state, draw_launcher, on_msg) {
+                    alive = false
+                    break
+                }
+            }
+            if !alive || state.quit_requested || scene.quit { break }
+            sync_live_preview(mut state)
+            sync_visible_icons(mut state, mut sh, mut scene)
+            sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
+            step_and_present(mut sh, mut scene, state)
+        }
+
+        release_icon_cache(mut state, mut sh)
+        close_popout(mut pop)
+        sh.close()
+        if state.should_exec is .Some(chosen) {
+            execute_chosen(mut state, chosen, state.exec_query, state.exec_shift, state.exec_ctrl)
+        } else if state.did_preview_win || state.did_preview_tab {
+            revert_live_preview(mut state)
+        }
+        let _ = latest_gen.fetch_add(1u64, .AcqRel)
+        std.sync.Channel.close(req_ch)
+        let _ = std.tasks.Task.join_ok(move bg)
     }
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move res_ch)
     0u8
 }
 
@@ -1225,13 +1273,21 @@ priv fn refresh_one_static_source(mut state: AppState) needs { std.sys.Fs, std.s
     state.bg_scan_stage = if state.bg_scan_stage >= 4u8 { 0u8 } else { state.bg_scan_stage + 1u8 }
 }
 
-priv fn show_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, mut scene: ui.Scene<Msg>, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
+priv fn show_daemon_panel(
+    mut sh: ui.Window,
+    mut pop: ImagePopout,
+    req_ch: std.sync.Channel<PreviewReq>,
+    res_ch: std.sync.Channel<PreviewRes>,
+    latest_gen: std.sync.Atomic<u64>,
+    mut scene: ui.Scene<Msg>,
+    mut state: AppState,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
     state.now_sec = now_epoch_sec()
     state.scope = .Unified
     state.query = ""
     state.hint_mode = false
     state.last_j_ns = 0u64
-    state.browse_dir = ""
+    state.file_root = ""
     state.path_dir_cached = ""
     state.did_preview_win = false
     state.did_preview_tab = false
@@ -1251,14 +1307,15 @@ priv fn show_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, mut scene: ui
     focus_search_and_present(mut sh, mut scene, mut state)
     refresh_live_state(mut state, mut sh)
     recompute(mut state)
-    sync_image_popout(mut pop, state, sh)
+    sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
     step_and_present(mut sh, mut scene, state)
 }
 
-priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
+priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, latest_gen: std.sync.Atomic<u64>, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
     state.hide_requested = false
     state.hint_mode = false
     state.last_j_ns = 0u64
+    let _ = latest_gen.fetch_add(1u64, .AcqRel)
     // Close the side popout's secondary Vulkan surface while idle to keep resident RAM lean.
     close_popout(mut pop)
     if state.visible {
@@ -1279,7 +1336,7 @@ priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, mut state: Ap
     }
 }
 
-priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, ui.WindowHost, ui.WaylandHost } {
+priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
     let sock_path = ipc_socket_path()
     let .Some(listener) = bind_ipc_listener(sock_path) else {
         let _ = std.sys.Stdio.eprintln("hemorrhagic: daemon already running on ${sock_path}")
@@ -1293,7 +1350,7 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
     let home = std.sys.Env.var("HOME") ?? ""
     let pal = load_palette(home)
     let idx = build_index()
-    let matcher = fuzzy.Matcher.new(.Smart)
+    let matcher = fuzzy.Matcher.new(.Insensitive)
     let state = AppState {
         pal
         idx
@@ -1330,89 +1387,104 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
     let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
     let text = ui.OutlineText {}
 
-    loop {
-        if state.quit_requested || !sh.is_open() { break }
-        let wait_ms = if state.visible { 16u64 } else { 5000u64 }
-        let n = {
-            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
-            sh.poll_window(wait_ms, mut into, mut scene, text)
+    let (mpd_port, mpd_pass) = mpd_tcp_endpoint()
+    let req_ch = std.sync.Channel.unbounded<PreviewReq>()
+    let res_ch = std.sync.Channel.unbounded<PreviewRes>()
+    let latest_gen = std.sync.Atomic.new(0u64)
+
+    scope {
+        let bg = fork {
+            preview_worker_loop(req_ch, res_ch, latest_gen, mpd_port, mpd_pass)
         }
-        let ipc_fired = false
-        for i in 0..n {
-            let raw_ev = ev_buf.get(i)
-            if raw_ev.kind == EV_IPC {
-                ipc_fired = true
+        loop {
+            if state.quit_requested || !sh.is_open() { break }
+            let wait_ms = if state.visible { 16u64 } else { 5000u64 }
+            let n = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+                sh.poll_window(wait_ms, mut into, mut scene, text)
+            }
+            let ipc_fired = false
+            for i in 0..n {
+                let raw_ev = ev_buf.get(i)
+                if raw_ev.kind == EV_IPC {
+                    ipc_fired = true
+                    continue
+                }
+                if state.visible {
+                    let ev = remap_paste_chord(raw_ev)
+                    if !sh.route_event_with(ev, mut scene, mut state, draw_launcher, on_msg) {
+                        state.hide_requested = true
+                        break
+                    }
+                }
+            }
+
+            if ipc_fired {
+                if drain_ipc_commands(listener) is .Some(cmd) {
+                    match cmd {
+                        .Toggle => {
+                            if state.visible {
+                                state.hide_requested = true
+                            } else {
+                                show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state)
+                            }
+                        }
+                        .Show => {
+                            if !state.visible {
+                                show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state)
+                            }
+                        }
+                        .Hide => {
+                            if state.visible {
+                                state.hide_requested = true
+                            }
+                        }
+                        .Reload => {
+                            refresh_static_index(mut state)
+                            refresh_live_state(mut state, mut sh)
+                            recompute(mut state)
+                        }
+                        .Quit => {
+                            state.quit_requested = true
+                        }
+                    }
+                }
+                if fd_wake_opt is .Some(fw) {
+                    let _ = fw.rearm()
+                }
+            }
+
+            if state.quit_requested { break }
+
+            if state.hide_requested {
+                hide_daemon_panel(mut sh, mut pop, latest_gen, mut state)
                 continue
             }
+
             if state.visible {
-                let ev = remap_paste_chord(raw_ev)
-                if !sh.route_event_with(ev, mut scene, mut state, draw_launcher, on_msg) {
-                    state.hide_requested = true
-                    break
+                sync_live_preview(mut state)
+                sync_visible_icons(mut state, mut sh, mut scene)
+                sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
+                step_and_present(mut sh, mut scene, state)
+            } else {
+                let now = std.perf.now_ns()
+                if state.bg_scan_stage > 0u8 || (now > state.last_full_scan_ns && (now - state.last_full_scan_ns) >= BG_REINDEX_NS) {
+                    refresh_one_static_source(mut state)
                 }
             }
         }
 
-        if ipc_fired {
-            if drain_ipc_commands(listener) is .Some(cmd) {
-                match cmd {
-                    .Toggle => {
-                        if state.visible {
-                            state.hide_requested = true
-                        } else {
-                            show_daemon_panel(mut sh, mut pop, mut scene, mut state)
-                        }
-                    }
-                    .Show => {
-                        if !state.visible {
-                            show_daemon_panel(mut sh, mut pop, mut scene, mut state)
-                        }
-                    }
-                    .Hide => {
-                        if state.visible {
-                            state.hide_requested = true
-                        }
-                    }
-                    .Reload => {
-                        refresh_static_index(mut state)
-                        refresh_live_state(mut state, mut sh)
-                        recompute(mut state)
-                    }
-                    .Quit => {
-                        state.quit_requested = true
-                    }
-                }
-            }
-            if fd_wake_opt is .Some(fw) {
-                let _ = fw.rearm()
-            }
+        if state.visible && (state.did_preview_win || state.did_preview_tab) {
+            revert_live_preview(mut state)
         }
-
-        if state.quit_requested { break }
-
-        if state.hide_requested {
-            hide_daemon_panel(mut sh, mut pop, mut state)
-            continue
-        }
-
-        if state.visible {
-            sync_live_preview(mut state)
-            sync_visible_icons(mut state, mut sh, mut scene)
-            sync_image_popout(mut pop, state, sh)
-            step_and_present(mut sh, mut scene, state)
-        } else {
-            let now = std.perf.now_ns()
-            if state.bg_scan_stage > 0u8 || (now > state.last_full_scan_ns && (now - state.last_full_scan_ns) >= BG_REINDEX_NS) {
-                refresh_one_static_source(mut state)
-            }
-        }
+        release_icon_cache(mut state, mut sh)
+        close_popout(mut pop)
+        let _ = latest_gen.fetch_add(1u64, .AcqRel)
+        std.sync.Channel.close(req_ch)
+        let _ = std.tasks.Task.join_ok(move bg)
     }
-
-    if state.visible && (state.did_preview_win || state.did_preview_tab) {
-        revert_live_preview(mut state)
-    }
-    release_icon_cache(mut state, mut sh)
-    close_popout(mut pop)
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move res_ch)
 
     if fd_wake_opt is .Some(fw) {
         let mut_fw = fw
@@ -1468,7 +1540,7 @@ priv fn run_bench() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.
         "f shell.qml", "github.com", "yt nixos", "@herdr", "t reddit",
         "#salt", "!wall", "%http", "$$alacritty",
     ]
-    let m = fuzzy.Matcher.new(.Smart)
+    let m = fuzzy.Matcher.new(.Insensitive)
 
     for q in queries {
         let _ = rank_all(mut m, idx, q, [], 12u64)
@@ -1502,7 +1574,7 @@ priv fn run_bench() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.
 // ── Main Entry ───────────────────────────────────────────────────────────────
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.WaylandHost } {
         let args = std.os.args()
         if args.len() > 0u64 {
             let cmd = args[0]

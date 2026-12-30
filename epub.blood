@@ -1,0 +1,678 @@
+namespace hemorrhagic
+
+// Pure-Blood EPUB reader (ZIP EOCD/Central Directory via `pread` + `std.compress.deflate.inflate`
+// + OPF/container.xml/XHTML cover parser). Reads only ~50 KB even from 500 MB EPUBs with zero
+// Python or shell subprocesses.
+
+priv struct ZipEntry {
+    name: str
+    method: u16
+    comp_size: u64
+    uncomp_size: u64
+    local_off: u64
+}
+
+pub struct EpubParsed {
+    pub title: str = ""
+    pub author: str = ""
+    pub lang: str = ""
+    pub chapters: u64 = 0u64
+    pub cover_bytes: Option<Vec<u8>> = .None
+}
+
+priv fn zip_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn zip_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn zip_find_eocd(tail: [u8]) -> Option<(u64, u64)> {
+    let n = tail.len()
+    if n < 22u64 { return .None }
+    let pos = n - 22u64
+    loop {
+        if tail[pos] == 0x50u8 && tail[pos + 1u64] == 0x4Bu8
+            && tail[pos + 2u64] == 0x05u8 && tail[pos + 3u64] == 0x06u8 {
+            let comment_len = zip_u16_le(tail, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == n {
+                let cd_size = zip_u32_le(tail, pos + 12u64).to_u64()
+                let cd_off = zip_u32_le(tail, pos + 16u64).to_u64()
+                return .Some((cd_off, cd_size))
+            }
+        }
+        if pos == 0u64 { break }
+        pos -= 1u64
+    }
+    .None
+}
+
+priv fn zip_parse_cd(cd: [u8]) -> Vec<ZipEntry> {
+    let entries: Vec<ZipEntry> = []
+    let n = cd.len()
+    let pos: u64 = 0u64
+    while pos + 46u64 <= n && entries.len() < 16384u64 {
+        if cd[pos] != 0x50u8 || cd[pos + 1u64] != 0x4Bu8
+            || cd[pos + 2u64] != 0x01u8 || cd[pos + 3u64] != 0x02u8 {
+            break
+        }
+        let method = zip_u16_le(cd, pos + 10u64)
+        let comp_size = zip_u32_le(cd, pos + 20u64).to_u64()
+        let uncomp_size = zip_u32_le(cd, pos + 24u64).to_u64()
+        let name_len = zip_u16_le(cd, pos + 28u64).to_u64()
+        let extra_len = zip_u16_le(cd, pos + 30u64).to_u64()
+        let comment_len = zip_u16_le(cd, pos + 32u64).to_u64()
+        let local_off = zip_u32_le(cd, pos + 42u64).to_u64()
+        let rec_end = pos + 46u64 + name_len + extra_len + comment_len
+        if rec_end > n { break }
+
+        let nb = std.bytes.Bytes.with_capacity(name_len)
+        for i in 0..name_len {
+            nb.push_byte(cd[pos + 46u64 + i])
+        }
+        let name = std.text.from_utf8_lossy(nb.view_of())
+        entries.push(ZipEntry { name, method, comp_size, uncomp_size, local_off })
+        pos = rec_end
+    }
+    entries
+}
+
+priv fn zip_read_entry(fd: std.os.Fd, file_len: u64, e: ZipEntry, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if e.uncomp_size > max_bytes || e.comp_size > max_bytes + 4096u64 { return .None }
+    if e.local_off + 30u64 > file_len { return .None }
+    let lfh = std.sys.Fs.read_exact_at(fd, e.local_off, 30u64) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let lv = lfh.view_of()
+    if lv.len() != 30u64 || lv[0] != 0x50u8 || lv[1] != 0x4Bu8 || lv[2] != 0x03u8 || lv[3] != 0x04u8 {
+        return .None
+    }
+    let name_len = zip_u16_le(lv, 26u64).to_u64()
+    let extra_len = zip_u16_le(lv, 28u64).to_u64()
+    let data_off = e.local_off + 30u64 + name_len + extra_len
+    if data_off + e.comp_size > file_len { return .None }
+    let comp = std.sys.Fs.read_exact_at(fd, data_off, e.comp_size) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if e.method == 0u16 {
+        return .Some(move comp)
+    }
+    if e.method == 8u16 {
+        let opts = std.compress.deflate.Options {
+            max_out: max_bytes
+            max_blocks: 65536u64
+            size_hint: e.uncomp_size
+        }
+        let dec = std.compress.deflate.inflate(comp.view_of(), opts) catch {
+            _ => return .None
+        }
+        return .Some(move dec)
+    }
+    .None
+}
+
+priv fn zip_find_ci(entries: [ZipEntry], target: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(target)
+    for i in 0..entries.len() {
+        if std.text.ascii_lower_str(entries[i].name) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn url_decode_href(raw: str) -> str {
+    let end = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 35u8 || b == 63u8 { // '#' or '?'
+            end = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < end {
+            if hex_val(raw.byte(i + 1u64)) is .Some(hi) {
+                if hex_val(raw.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn posix_dirname(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(s) {
+        path[0..s].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn posix_join_norm(base_dir: str, rel_raw: str) -> str {
+    let rel = url_decode_href(rel_raw)
+    let combined = if rel.starts_with("/") || base_dir.is_empty() {
+        rel
+    } else {
+        "${base_dir}/${rel}"
+    }
+    let segs: Vec<str> = []
+    for part in combined.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if segs.len() > 0u64 {
+                let _ = segs.pop() catch { NotFound {} => "" }
+            }
+        } else {
+            segs.push(part.clone())
+        }
+    }
+    std.text.join(segs, "/")
+}
+
+priv fn xml_unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 38u8 { // '&'
+            let semi = s.find_from(";", i + 1u64) catch { NotFound {} => n }
+            if semi < n && semi - i <= 10u64 {
+                let ent = s[(i + 1u64)..semi]
+                if ent == "amp" { out.push_byte(38u8); i = semi + 1u64; continue }
+                if ent == "lt" { out.push_byte(60u8); i = semi + 1u64; continue }
+                if ent == "gt" { out.push_byte(62u8); i = semi + 1u64; continue }
+                if ent == "quot" { out.push_byte(34u8); i = semi + 1u64; continue }
+                if ent == "apos" { out.push_byte(39u8); i = semi + 1u64; continue }
+                if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let cp: u64 = 0u64
+                    let ok = ent.len() > 2u64
+                    for k in 2..ent.len() {
+                        if hex_val(ent.byte(k)) is .Some(d) {
+                            cp = (cp << 4u64) | d.to_u64()
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok && cp >= 32u64 && cp < 127u64 {
+                        out.push_byte(cp.to_u8())
+                        i = semi + 1u64
+                        continue
+                    }
+                } else if ent.starts_with("#") {
+                    let cp = std.num.parse_u64(ent[1..ent.len()]) catch {
+                        std.Malformed { .. } => 0u64
+                        std.Overflow { .. } => 0u64
+                    }
+                    if cp >= 32u64 && cp < 127u64 {
+                        out.push_byte(cp.to_u8())
+                        i = semi + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn xml_tag_local_name(tag: str) -> str {
+    let n = tag.len()
+    let i: u64 = 0u64
+    while i < n && is_xml_ws(tag.byte(i)) { i += 1u64 }
+    if i >= n { return "" }
+    let first = tag.byte(i)
+    if first == 47u8 || first == 33u8 || first == 63u8 { return "" } // '/', '!', '?'
+    let start = i
+    let colon: Option<u64> = .None
+    while i < n {
+        let b = tag.byte(i)
+        if is_xml_ws(b) || b == 47u8 || b == 62u8 { break }
+        if b == 58u8 { colon = .Some(i) }
+        i += 1u64
+    }
+    let lo = if colon is .Some(c) { c + 1u64 } else { start }
+    if lo >= i { return "" }
+    std.text.ascii_lower_str(tag[lo..i].clone())
+}
+
+// Extracts an attribute value from inside `<tag ...>` by local name (matches `href="..."`
+// and namespaced `xlink:href="..."`, with either double or single quotes).
+priv fn xml_attr(tag: str, want_local: str) -> str {
+    let n = tag.len()
+    let want = std.text.ascii_lower_str(want_local)
+    let i: u64 = 0u64
+    // Skip tag name first.
+    while i < n && is_xml_ws(tag.byte(i)) { i += 1u64 }
+    while i < n && !is_xml_ws(tag.byte(i)) && tag.byte(i) != 47u8 { i += 1u64 }
+
+    while i < n {
+        while i < n && is_xml_ws(tag.byte(i)) { i += 1u64 }
+        if i >= n || tag.byte(i) == 47u8 { break }
+        let name_start = i
+        let colon: Option<u64> = .None
+        while i < n {
+            let b = tag.byte(i)
+            if b == 61u8 || is_xml_ws(b) || b == 47u8 { break }
+            if b == 58u8 { colon = .Some(i) }
+            i += 1u64
+        }
+        let name_end = i
+        while i < n && is_xml_ws(tag.byte(i)) { i += 1u64 }
+        if i >= n || tag.byte(i) != 61u8 {
+            if i < n { i += 1u64 }
+            continue
+        }
+        i += 1u64 // skip '='
+        while i < n && is_xml_ws(tag.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let q = tag.byte(i)
+        if q != 34u8 && q != 39u8 {
+            while i < n && !is_xml_ws(tag.byte(i)) { i += 1u64 }
+            continue
+        }
+        i += 1u64
+        let val_start = i
+        while i < n && tag.byte(i) != q { i += 1u64 }
+        let val_end = i
+        if i < n { i += 1u64 }
+
+        let local_start = if colon is .Some(c) { c + 1u64 } else { name_start }
+        if local_start < name_end && std.text.ascii_lower_str(tag[local_start..name_end].clone()) == want {
+            return xml_unescape(tag[val_start..val_end].clone())
+        }
+    }
+    ""
+}
+
+priv fn tag_is_self_closing(tag: str) -> bool {
+    let i = tag.len()
+    while i > 0u64 && is_xml_ws(tag.byte(i - 1u64)) { i -= 1u64 }
+    i > 0u64 && tag.byte(i - 1u64) == 47u8
+}
+
+priv fn parse_container_opf(xml: str) -> str {
+    let n = xml.len()
+    let i: u64 = 0u64
+    while i < n {
+        let lt = xml.find_from("<", i) catch { NotFound {} => break }
+        let gt = xml.find_from(">", lt + 1u64) catch { NotFound {} => break }
+        let tag = xml[(lt + 1u64)..gt]
+        if xml_tag_local_name(tag) == "rootfile" {
+            let fp = xml_attr(tag, "full-path")
+            if !fp.is_empty() { return fp }
+        }
+        i = gt + 1u64
+    }
+    ""
+}
+
+priv fn extract_xhtml_image_href(xhtml: str) -> str {
+    let n = xhtml.len()
+    let i: u64 = 0u64
+    while i < n {
+        let lt = xhtml.find_from("<", i) catch { NotFound {} => break }
+        let gt = xhtml.find_from(">", lt + 1u64) catch { NotFound {} => break }
+        let tag = xhtml[(lt + 1u64)..gt]
+        let name = xml_tag_local_name(tag)
+        if name == "img" {
+            let src = xml_attr(tag, "src")
+            if !src.is_empty() { return src }
+        } else if name == "image" {
+            let href = xml_attr(tag, "href")
+            if !href.is_empty() { return href }
+        }
+        i = gt + 1u64
+    }
+    ""
+}
+
+priv fn has_word_token(s: str, word: str) -> bool {
+    for tok in s.split(" ") {
+        if tok.trim() == word { return true }
+    }
+    false
+}
+
+priv fn is_raster_cover_name(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") || low.ends_with(".webp")
+}
+
+// Parses an EPUB file natively in Blood via `pread` + `std.compress.deflate.inflate`.
+pub fn parse_epub_native(path: str) -> Option<EpubParsed> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    let file_len = st.len
+    if file_len < 22u64 { return .None }
+
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let tail_len = if file_len > 65557u64 { 65557u64 } else { file_len }
+    let tail = std.sys.Fs.read_exact_at(fd, file_len - tail_len, tail_len) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let .Some((cd_off, cd_size)) = zip_find_eocd(tail.view_of()) else { return .None }
+    if cd_size == 0u64 || cd_size > 8388608u64 || cd_off + cd_size > file_len { return .None }
+
+    let cd_raw = std.sys.Fs.read_exact_at(fd, cd_off, cd_size) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let entries = zip_parse_cd(cd_raw.view_of())
+    if entries.len() == 0u64 { return .None }
+
+    // 1. Locate OPF path via META-INF/container.xml (or fallback first `.opf`).
+    let opf_path = ""
+    if zip_find_ci(entries.view_of(), "META-INF/container.xml") is .Some(cix) {
+        if zip_read_entry(fd, file_len, entries[cix], 262144u64) is .Some(cbytes) {
+            opf_path = parse_container_opf(std.text.from_utf8_lossy(cbytes.view_of()))
+        }
+    }
+    if opf_path.is_empty() {
+        for e in entries {
+            if std.text.ascii_lower_str(e.name).ends_with(".opf") {
+                opf_path = e.name.clone()
+                break
+            }
+        }
+    }
+
+    let title = ""
+    let author = ""
+    let lang = ""
+    let chapters: u64 = 0u64
+    let cover_zip_path = ""
+    let xhtml_cover_zip_path = ""
+
+    // 2. Parse OPF metadata + manifest + cover pointers natively.
+    if !opf_path.is_empty() {
+        if zip_find_ci(entries.view_of(), opf_path) is .Some(oix) {
+            if zip_read_entry(fd, file_len, entries[oix], 4194304u64) is .Some(obytes) {
+                let opf_xml = std.text.from_utf8_lossy(obytes.view_of())
+                let opf_dir = posix_dirname(entries[oix].name)
+                let manifest_href: Map<str, str> = Map.new()
+                let manifest_type: Map<str, str> = Map.new()
+                let meta_cover_id = ""
+                let epub3_cover_href = ""
+                let guide_cover_href = ""
+
+                let n = opf_xml.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let lt = opf_xml.find_from("<", i) catch { NotFound {} => break }
+                    let gt = opf_xml.find_from(">", lt + 1u64) catch { NotFound {} => break }
+                    let tag = opf_xml[(lt + 1u64)..gt]
+                    let lname = xml_tag_local_name(tag)
+                    let self_close = tag_is_self_closing(tag)
+
+                    if !self_close && (lname == "title" || lname == "creator" || lname == "language") {
+                        let close_lt = opf_xml.find_from("</", gt + 1u64) catch { NotFound {} => gt + 1u64 }
+                        if close_lt > gt + 1u64 {
+                            let val = xml_unescape(opf_xml[(gt + 1u64)..close_lt].clone()).trim().clone()
+                            if lname == "title" && title.is_empty() && !val.is_empty() {
+                                title = move val
+                            } else if lname == "creator" && author.is_empty() && !val.is_empty() {
+                                author = move val
+                            } else if lname == "language" && lang.is_empty() && !val.is_empty() {
+                                lang = move val
+                            }
+                        }
+                    } else if lname == "itemref" {
+                        chapters += 1u64
+                    } else if lname == "meta" {
+                        if std.text.ascii_lower_str(xml_attr(tag, "name")) == "cover" {
+                            let cid = xml_attr(tag, "content")
+                            if !cid.is_empty() && meta_cover_id.is_empty() {
+                                meta_cover_id = cid
+                            }
+                        }
+                    } else if lname == "item" {
+                        let iid = xml_attr(tag, "id")
+                        let href = xml_attr(tag, "href")
+                        let mtype = std.text.ascii_lower_str(xml_attr(tag, "media-type"))
+                        let props = std.text.ascii_lower_str(xml_attr(tag, "properties"))
+                        if !iid.is_empty() && !href.is_empty() {
+                            manifest_href.insert(iid.clone(), href.clone())
+                            manifest_type.insert(iid, mtype.clone())
+                        }
+                        if epub3_cover_href.is_empty() && !href.is_empty() && has_word_token(props, "cover-image") {
+                            epub3_cover_href = href
+                        }
+                    } else if lname == "reference" {
+                        if guide_cover_href.is_empty() && std.text.ascii_lower_str(xml_attr(tag, "type")) == "cover" {
+                            guide_cover_href = xml_attr(tag, "href")
+                        }
+                    }
+                    i = gt + 1u64
+                }
+
+                // Resolve cover candidate in priority order: EPUB 3 cover-image -> EPUB 2 meta cover -> guide cover.
+                if !epub3_cover_href.is_empty() {
+                    cover_zip_path = posix_join_norm(opf_dir, epub3_cover_href)
+                }
+                if cover_zip_path.is_empty() && !meta_cover_id.is_empty() {
+                    let href_opt = manifest_href.lookup(meta_cover_id)
+                    if href_opt is .Some(chref) {
+                        let ctype = manifest_type.lookup(meta_cover_id) ?? ""
+                        let full = posix_join_norm(opf_dir, chref)
+                        if ctype.starts_with("image/") || is_raster_cover_name(full) {
+                            cover_zip_path = full
+                        } else {
+                            xhtml_cover_zip_path = full
+                        }
+                    }
+                }
+                if cover_zip_path.is_empty() && xhtml_cover_zip_path.is_empty() && !guide_cover_href.is_empty() {
+                    let full = posix_join_norm(opf_dir, guide_cover_href)
+                    if is_raster_cover_name(full) {
+                        cover_zip_path = full
+                    } else {
+                        xhtml_cover_zip_path = full
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. If the cover pointer is an XHTML cover wrapper page, extract its embedded image href.
+    if cover_zip_path.is_empty() && !xhtml_cover_zip_path.is_empty() {
+        if zip_find_ci(entries.view_of(), xhtml_cover_zip_path) is .Some(xix) {
+            if zip_read_entry(fd, file_len, entries[xix], 524288u64) is .Some(xbytes) {
+                let xhtml = std.text.from_utf8_lossy(xbytes.view_of())
+                let img_href = extract_xhtml_image_href(xhtml)
+                if !img_href.is_empty() {
+                    cover_zip_path = posix_join_norm(posix_dirname(entries[xix].name), img_href)
+                }
+            }
+        }
+    }
+
+    // 4. Fallback: search ZIP entries for a raster image containing "cover" in its name.
+    if cover_zip_path.is_empty() || zip_find_ci(entries.view_of(), cover_zip_path) is .None {
+        for e in entries {
+            let nl = std.text.ascii_lower_str(e.name)
+            if nl.contains("cover") && is_raster_cover_name(nl) {
+                cover_zip_path = e.name.clone()
+                break
+            }
+        }
+    }
+
+    let cover_bytes: Option<Vec<u8>> = .None
+    if !cover_zip_path.is_empty() {
+        if zip_find_ci(entries.view_of(), cover_zip_path) is .Some(img_ix) {
+            cover_bytes = zip_read_entry(fd, file_len, entries[img_ix], 16777216u64)
+        }
+    }
+
+    .Some(EpubParsed { title, author, lang, chapters, cover_bytes: move cover_bytes })
+}
+
+// Extracts EPUB cover image (if present) + title/author/chapter metadata natively in Blood.
+pub fn decode_epub_preview(path: str, max_w: u64, max_h: u64) -> (Option<DecodedPreview>, Vec<str>, u64) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(ep) = parse_epub_native(path) else { return (.None, [], 0u64) }
+    let meta_lines: Vec<str> = []
+    if !ep.title.is_empty() { meta_lines.push("Title:    ${ep.title}") }
+    if !ep.author.is_empty() { meta_lines.push("Author:   ${ep.author}") }
+    if ep.chapters > 0u64 { meta_lines.push("Sections: ${ep.chapters}") }
+    if !ep.lang.is_empty() { meta_lines.push("Language: ${ep.lang}") }
+
+    if ep.cover_bytes is .Some(raw) {
+        if raw.len() > 16u64 {
+            let cover_tmp = "/tmp/hemorrhagic-bg-epub-cover.img"
+            let wrote = try {
+                std.sys.Fs.write(cover_tmp, raw)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if wrote {
+                let dec = decode_image_preview(cover_tmp, max_w, max_h)
+                let _ = try { std.sys.Fs.remove(cover_tmp)? } catch { std.sys.IoError { .. } => () }
+                return (move dec, move meta_lines, ep.chapters)
+            }
+        }
+    }
+    (.None, move meta_lines, ep.chapters)
+}
+
+priv fn push_zip_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn push_zip_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn build_test_zip(items: [(str, Vec<u8>, bool)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let cd: Vec<u8> = []
+    for item in items {
+        let name = item.0
+        let raw = item.1
+        let use_deflate = item.2
+        let off = out.len().to_u32()
+        let comp = if use_deflate {
+            std.compress.deflate.deflate(raw.view_of())
+        } else {
+            raw.clone()
+        }
+        let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+        // Local File Header
+        push_zip_u32(mut out, 0x04034B50u32)
+        push_zip_u16(mut out, 20u16)
+        push_zip_u16(mut out, 0u16)
+        push_zip_u16(mut out, method)
+        push_zip_u16(mut out, 0u16)
+        push_zip_u16(mut out, 0u16)
+        push_zip_u32(mut out, 0u32)
+        push_zip_u32(mut out, comp.len().to_u32())
+        push_zip_u32(mut out, raw.len().to_u32())
+        push_zip_u16(mut out, name.len().to_u16())
+        push_zip_u16(mut out, 0u16)
+        for i in 0..name.len() { out.push(name.byte(i)) }
+        for b in comp { out.push(b) }
+
+        // Central Directory Header
+        push_zip_u32(mut cd, 0x02014B50u32)
+        push_zip_u16(mut cd, 20u16)
+        push_zip_u16(mut cd, 20u16)
+        push_zip_u16(mut cd, 0u16)
+        push_zip_u16(mut cd, method)
+        push_zip_u16(mut cd, 0u16)
+        push_zip_u16(mut cd, 0u16)
+        push_zip_u32(mut cd, 0u32)
+        push_zip_u32(mut cd, comp.len().to_u32())
+        push_zip_u32(mut cd, raw.len().to_u32())
+        push_zip_u16(mut cd, name.len().to_u16())
+        push_zip_u16(mut cd, 0u16)
+        push_zip_u16(mut cd, 0u16)
+        push_zip_u16(mut cd, 0u16)
+        push_zip_u16(mut cd, 0u16)
+        push_zip_u32(mut cd, 0u32)
+        push_zip_u32(mut cd, off)
+        for i in 0..name.len() { cd.push(name.byte(i)) }
+    }
+    let cd_off = out.len().to_u32()
+    let cd_len = cd.len().to_u32()
+    for b in cd { out.push(b) }
+    // EOCD
+    push_zip_u32(mut out, 0x06054B50u32)
+    push_zip_u16(mut out, 0u16)
+    push_zip_u16(mut out, 0u16)
+    push_zip_u16(mut out, items.len().to_u16())
+    push_zip_u16(mut out, items.len().to_u16())
+    push_zip_u32(mut out, cd_len)
+    push_zip_u32(mut out, cd_off)
+    push_zip_u16(mut out, 0u16)
+    out
+}
+
+test "parse_epub_native reads deflated container, OPF metadata, and cover image natively" {
+    assert posix_join_norm("OEBPS", "../Images/Cover%20Art.jpg#top") == "Images/Cover Art.jpg"
+    assert xml_unescape("Crime &amp; Punishment &#x21;") == "Crime & Punishment !"
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hem-epub-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = std.r#test.TempDir.close(move dir) catch { std.sys.IoError { .. } => () } }
+        let p = "${dir.path()}/sample.epub"
+
+        let container = "<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>"
+        let opf = "<package><metadata><dc:title>Ficciones &amp; Labyrinths</dc:title><dc:creator>Jorge Luis Borges</dc:creator><dc:language>en</dc:language><meta name=\"cover\" content=\"cov\"/></metadata><manifest><item id=\"cov\" href=\"img/cover%201.jpg\" media-type=\"image/jpeg\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/><itemref idref=\"c3\"/></spine></package>"
+        let fake_jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x10u8, 0x4Au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0xFFu8, 0xD9u8]
+
+        let items: Vec<(str, Vec<u8>, bool)> = [
+            ("META-INF/container.xml", std.bytes.of_str(container), true),
+            ("OEBPS/content.opf", std.bytes.of_str(opf), true),
+            ("OEBPS/img/cover 1.jpg", fake_jpg, false),
+        ]
+        let zbytes = build_test_zip(items.view_of())
+        let ok = try { std.sys.Fs.write(p, zbytes)?; true } catch { std.sys.IoError { .. } => false }
+        assert ok
+
+        let parsed = parse_epub_native(p)
+        assert parsed is .Some(ep)
+            && ep.title == "Ficciones & Labyrinths"
+            && ep.author == "Jorge Luis Borges"
+            && ep.lang == "en"
+            && ep.chapters == 3u64
+            && ep.cover_bytes is .Some(cb)
+            && cb.len() == 18u64
+    }
+}
