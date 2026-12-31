@@ -19,8 +19,14 @@ pub const VISIBLE_ROWS: u64 = 8u64
 priv const JK_CHORD_NS: u64 = 200000000u64 // 200ms better-escape style `jk` chord for hint mode
 priv const HINT_LABELS: [str; 8] = ["a", "s", "d", "f", "j", "k", "l", ";"]
 
-// User font slots (>= ui.FACE_USER = 16): only 2 weights registered (Regular + Medium)
-// to save ~18 MB of mmapped OTF RSS while preserving crisp visual hierarchy.
+// Shared TrueType font config: 2 weights (Regular + Medium) across 3 point sizes so
+// `pkg/ui`'s per-size FreeType cache opens far fewer faces and avoids CFF `.otf` heap bloat.
+pub const FONT_FAMILY: str = "Maple Mono NL NF"
+pub const FONT_PT_ICON: f32 = 14.0
+pub const FONT_PT_BODY: f32 = 13.0
+pub const FONT_PT_META: f32 = 11.0
+pub const TITLE_MAX_CHARS: u64 = 38u64
+pub const SUB_MAX_CHARS: u64 = 22u64
 pub const FACE_REG: u8 = ui.FACE_USER
 pub const FACE_MED: u8 = ui.FACE_USER + 1u8
 pub const FACE_SEMI: u8 = FACE_MED
@@ -101,9 +107,8 @@ priv fn search_field_id() -> ui.Id {
 }
 
 priv fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
-    let fam = "SFRounded Nerd Font"
-    let _ = sh.font(FACE_REG, fam, 0u8)
-    let _ = sh.font(FACE_MED, fam, 1u8)
+    let _ = sh.font(FACE_REG, FONT_FAMILY, 0u8)
+    let _ = sh.font(FACE_MED, FONT_FAMILY, 1u8)
 }
 
 priv fn is_panel_open(s: AppState) -> bool {
@@ -406,22 +411,22 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     })
     let search_icon = v.style(ui.Style {
         color: .Some(p.faint)
-        font: ui.Font { size_pt: 13.5, face: FACE_REG }
+        font: ui.Font { size_pt: FONT_PT_ICON, face: FACE_REG }
     })
     let field_style = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         border_w: 0.0
         color: .Some(p.fg)
         caret_ink: .Some(p.accent)
-        font: ui.Font { size_pt: 13.5, face: FACE_MED }
+        font: ui.Font { size_pt: FONT_PT_BODY, face: FACE_MED }
     })
     let hint_pill_txt = v.style(ui.Style {
         color: .Some(p.accent)
-        font: ui.Font { size_pt: 10.5, face: FACE_SEMI }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_SEMI }
     })
     let status_txt = v.style(ui.Style {
         color: .Some(p.secondary)
-        font: ui.Font { size_pt: 10.5, face: FACE_MED }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_MED }
     })
 
     // Quiet section label directly above results (e.g. "Pinned", "Windows", "~/Projects").
@@ -430,7 +435,7 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     })
     let sec_style = v.style(ui.Style {
         color: .Some(p.muted)
-        font: ui.Font { size_pt: 10.5, face: FACE_MED }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_MED }
     })
 
     // Pill selection highlights matching the floating pill aesthetic (concentric with 24px card).
@@ -450,11 +455,11 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
 
     let icon_sel = v.style(ui.Style {
         color: .Some(p.fg)
-        font: ui.Font { size_pt: 14.5, face: FACE_REG }
+        font: ui.Font { size_pt: FONT_PT_ICON, face: FACE_REG }
     })
     let icon_idle = v.style(ui.Style {
         color: .Some(p.muted)
-        font: ui.Font { size_pt: 14.5, face: FACE_REG }
+        font: ui.Font { size_pt: FONT_PT_ICON, face: FACE_REG }
     })
     let hint_key_box = v.style(ui.Style {
         bg: .Some(p.bar_bg)
@@ -462,27 +467,27 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     })
     let hint_key_txt = v.style(ui.Style {
         color: .Some(p.accent)
-        font: ui.Font { size_pt: 11.0, face: FACE_BOLD }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_BOLD }
     })
     let title_sel = v.style(ui.Style {
         color: .Some(p.fg)
-        font: ui.Font { size_pt: 13.0, face: FACE_MED }
+        font: ui.Font { size_pt: FONT_PT_BODY, face: FACE_MED }
     })
     let title_idle = v.style(ui.Style {
         color: .Some(p.fg)
-        font: ui.Font { size_pt: 13.0, face: FACE_REG }
+        font: ui.Font { size_pt: FONT_PT_BODY, face: FACE_REG }
     })
     let sub_sel = v.style(ui.Style {
         color: .Some(p.muted)
-        font: ui.Font { size_pt: 11.0, face: FACE_REG }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG }
     })
     let sub_idle = v.style(ui.Style {
         color: .Some(p.faint)
-        font: ui.Font { size_pt: 11.0, face: FACE_REG }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG }
     })
     let pin_mark = v.style(ui.Style {
         color: .Some(p.accent)
-        font: ui.Font { size_pt: 10.0, face: FACE_SEMI }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_SEMI }
     })
     let fav_clip = v.style(ui.Style {
         radius: 5.0
@@ -594,8 +599,8 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
                             let t_st = if is_sel { title_sel } else { title_idle }
                             let s_st = if is_sel { sub_sel } else { sub_idle }
 
-                            let clean_title = truncate_text(row_e.title, 44u64)
-                            let clean_sub = truncate_text(row_e.subtitle, 24u64)
+                            let clean_title = truncate_text(row_e.title, TITLE_MAX_CHARS)
+                            let clean_sub = truncate_text(row_e.subtitle, SUB_MAX_CHARS)
                             let pinned_row = !showing_pins && is_entry_pinned(s.idx.pins.view_of(), row_e)
 
                             v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 11.0, snap: true, style: r_st }) { v =>
@@ -1689,4 +1694,17 @@ test "hint mode parses homerow primary and shift secondary keys and jk insertion
     let csv = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 3u32, a: 118i32, b: 0i32, t_ns: 0u64 }
     assert remap_paste_chord(cv).mods == 3u32
     assert remap_paste_chord(csv).mods == 1u32
+}
+
+test "font config uses Maple Mono NL NF with 3 consolidated point sizes and monospace fit budget" {
+    assert FONT_FAMILY == "Maple Mono NL NF"
+    assert FONT_PT_ICON == 14.0
+    assert FONT_PT_BODY == 13.0
+    assert FONT_PT_META == 11.0
+    // Monospace advance (~0.6em): title (13pt) + subtitle (11pt) + gap fits inside 485pt row inner width.
+    assert TITLE_MAX_CHARS == 38u64 && SUB_MAX_CHARS == 22u64
+    let est_w = TITLE_MAX_CHARS.to_f32() * (FONT_PT_BODY * 0.6)
+        + SUB_MAX_CHARS.to_f32() * (FONT_PT_META * 0.6)
+        + 11.0
+    assert est_w <= 485.0
 }
