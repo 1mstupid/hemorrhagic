@@ -210,14 +210,32 @@ priv fn lookup_entry_icon_img(s: AppState, e: Entry) -> Option<ui.ImageId> {
     .Some(id)
 }
 
-priv fn release_icon_cache(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+priv fn release_idle_icon_textures(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
     s.icon_ids.for_each { _, id =>
         if !id.is_none() {
             sh.release_image(id)
         }
     }
     s.icon_ids = Map.new()
+}
+
+priv fn release_icon_cache(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    release_idle_icon_textures(mut s, mut sh)
     s.icon_failed = Set.new()
+}
+
+priv fn trim_idle_state(mut s: AppState) {
+    s.results = []
+    s.path_entries = []
+    s.path_dir_cached = ""
+    s.selected = 0u64
+    s.scroll_off = 0u64
+    s.idx.windows = []
+    s.idx.tabs = []
+    s.idx.clipboard = []
+    s.idx.processes = []
+    s.emoji_font = .None
+    s.emoji_font_tried = false
 }
 
 priv fn evict_emoji_icons_if_needed(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
@@ -1414,6 +1432,10 @@ priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, latest_gen: s
     } else if state.did_preview_win || state.did_preview_tab {
         revert_live_preview(mut state)
     }
+    // Release GPU icon textures and transient live slices after activation/revert completes
+    // so Helium window focusing and live-preview restore still see the session snapshot.
+    release_idle_icon_textures(mut state, mut sh)
+    trim_idle_state(mut state)
 }
 
 priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
@@ -1429,7 +1451,7 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
 
     let home = std.sys.Env.var("HOME") ?? ""
     let pal = load_palette(home)
-    let idx = build_index()
+    let idx = build_static_index()
     let matcher = fuzzy.Matcher.new(.Insensitive)
     let state = AppState {
         pal
@@ -1441,7 +1463,6 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
         visible: false
         last_full_scan_ns: std.perf.now_ns()
     }
-    recompute(mut state)
 
     let sh = ui.Window.open_layer(
         PANEL_W,
@@ -1707,4 +1728,72 @@ test "font config uses Maple Mono NL NF with 3 consolidated point sizes and mono
         + SUB_MAX_CHARS.to_f32() * (FONT_PT_META * 0.6)
         + 11.0
     assert est_w <= 485.0
+}
+
+test "trim_idle_state clears transient live data while preserving static index, cdp metadata, and icon_failed" {
+    let app = make_entry(.App, "Alacritty", "Terminal", "alacritty", "alacritty.desktop", "Alacritty", false, 0u64, false)
+    let win = make_entry(.Window, "Helium", "helium · ws 1", "abc", "helium", "Helium", false, 0u64, false)
+    let tab = make_entry(.Tab, "Docs", "example.com", "T1", "https://example.com", "Docs", false, 0u64, false)
+    let clip = make_entry(.Clipboard, "hello", "5c", "txt:hello", "", "hello", false, 0u64, false)
+    let proc_e = make_entry(.Process, "bash", "pid 1 · 4M", "1", "bash", "bash", false, 0u64, false)
+    let bmk = make_entry(.Bookmark, "NixOS", "nixos.org", "https://nixos.org", "nixos.org", "NixOS", false, 0u64, false)
+    let arena = std.bytes.Bytes.new()
+    let frec = make_file_rec(mut arena, "notes.md", false, 1u64, false)
+    let ci: Map<str, str> = Map.new()
+    ci.insert("alacritty", "Alacritty")
+    let idx = Index {
+        home: "/home/test"
+        apps: [app.clone()]
+        class_icons: ci
+        windows: [win.clone()]
+        tabs: [tab.clone()]
+        bookmarks: [bmk]
+        file_arena: arena
+        files: [frec]
+        music: [app.clone()]
+        actions: [app.clone()]
+        clipboard: [clip]
+        processes: [proc_e]
+        emojis: [app.clone()]
+        pins: [PinItem { kind: "app", title: "Alacritty", subtitle: "Terminal", value: "alacritty", extra: "alacritty.desktop" }]
+        cdp_port: 9333u64
+        cdp_available: true
+    }
+    let failed: Set<str> = Set.new()
+    failed.insert("missing-icon")
+    let st = AppState {
+        pal: Palette {}
+        idx
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        results: [win, tab]
+        selected: 1u64
+        scroll_off: 1u64
+        path_dir_cached: "/home/test"
+        path_entries: [app]
+        icon_failed: failed
+        emoji_font_tried: true
+        daemon_mode: true
+        visible: false
+    }
+
+    trim_idle_state(mut st)
+
+    assert st.results.len() == 0u64
+    assert st.path_entries.len() == 0u64
+    assert st.path_dir_cached.is_empty()
+    assert st.selected == 0u64 && st.scroll_off == 0u64
+    assert st.idx.windows.len() == 0u64
+    assert st.idx.tabs.len() == 0u64
+    assert st.idx.clipboard.len() == 0u64
+    assert st.idx.processes.len() == 0u64
+    assert st.emoji_font is .None && !st.emoji_font_tried
+
+    assert st.icon_failed.contains("missing-icon")
+    assert st.idx.home == "/home/test"
+    assert st.idx.cdp_port == 9333u64 && st.idx.cdp_available
+    assert st.idx.apps.len() == 1u64 && st.idx.class_icons.contains("alacritty")
+    assert st.idx.files.len() == 1u64 && st.idx.file_arena.len() > 0u64
+    assert st.idx.bookmarks.len() == 1u64 && st.idx.music.len() == 1u64
+    assert st.idx.actions.len() == 1u64 && st.idx.emojis.len() == 1u64
+    assert st.idx.pins.len() == 1u64
 }
