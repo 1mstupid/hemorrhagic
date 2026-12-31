@@ -1093,41 +1093,50 @@ pub fn scan_processes() -> Vec<Entry> needs { std.sys.Fs } {
     out
 }
 
-pub fn build_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
+pub fn build_static_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
     let home = std.sys.Env.var("HOME") ?? ""
     let (apps, class_icons) = scan_apps_with_icons(home)
     let (file_arena, files) = scan_files(home, 7u64, 25000u64)
     let bookmarks = scan_bookmarks(home)
-    let windows = fetch_hypr_windows()
-    let (tabs, cdp_port, cdp_available) = fetch_helium_tabs(home)
     let music = scan_music()
     let actions = build_shell_actions(home)
-    let clipboard = scan_clipboard(home)
-    let processes = scan_processes()
     let emojis = build_emoji_entries()
     let user_bangs = scan_user_bangs(home)
     let pins = load_pins(home)
     let frecency = load_frecency(home)
+    let cdp_port = detect_cdp_port(home)
     Index {
         home
         apps
         class_icons
-        windows
-        tabs
+        windows: []
+        tabs: []
         bookmarks
         file_arena
         files
         music
         actions
-        clipboard
-        processes
+        clipboard: []
+        processes: []
         emojis
         user_bangs
         pins
         frecency
         cdp_port
-        cdp_available
+        cdp_available: false
     }
+}
+
+pub fn build_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
+    let idx = build_static_index()
+    idx.windows = fetch_hypr_windows()
+    let (tabs, cdp_port, cdp_available) = fetch_helium_tabs(idx.home)
+    idx.tabs = move tabs
+    idx.cdp_port = cdp_port
+    idx.cdp_available = cdp_available
+    idx.clipboard = scan_clipboard(idx.home)
+    idx.processes = scan_processes()
+    idx
 }
 
 test "parse_desktop_file strips field codes and filters NoDisplay" {
@@ -1175,4 +1184,17 @@ test "parse_user_aliases_json and parse_user_bangs_json parse launcher-bangs.jso
     assert bangs.len() == 1u64 && bangs[0].key == "ytm"
     let aliases = parse_user_aliases_json(sample)
     assert aliases.len() == 1u64 && aliases[0].kind is .Action && aliases[0].title == "Edit Quickshell"
+}
+
+test "build_static_index populates static catalogs without live window, tab, clipboard, or process scans" {
+    provide { std.sys.Host } {
+        let idx = build_static_index()
+        assert idx.windows.len() == 0u64
+        assert idx.tabs.len() == 0u64
+        assert idx.clipboard.len() == 0u64
+        assert idx.processes.len() == 0u64
+        assert idx.actions.len() > 0u64
+        assert idx.emojis.len() > 0u64
+        assert idx.cdp_port > 0u64
+    }
 }

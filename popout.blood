@@ -167,9 +167,8 @@ pub fn make_image_popout(pal: Palette) -> ImagePopout {
 }
 
 priv fn register_popout_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
-    let fam = "SFRounded Nerd Font"
-    let _ = sh.font(FACE_REG, fam, 0u8)
-    let _ = sh.font(FACE_MED, fam, 1u8)
+    let _ = sh.font(FACE_REG, FONT_FAMILY, 0u8)
+    let _ = sh.font(FACE_MED, FONT_FAMILY, 1u8)
 }
 
 priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
@@ -205,15 +204,15 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
     })
     let body_style = v.style(ui.Style {
         color: .Some(p.fg)
-        font: ui.Font { size_pt: 12.0, face: FACE_REG }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG }
     })
     let title_style = v.style(ui.Style {
         color: .Some(p.fg)
-        font: ui.Font { size_pt: 11.0, face: FACE_MED }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_MED }
     })
     let dims_style = v.style(ui.Style {
         color: .Some(p.muted)
-        font: ui.Font { size_pt: 10.5, face: FACE_REG, tabular_digits: true }
+        font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG, tabular_digits: true }
     })
     let meta_row_style = v.style(ui.Style {
         pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 2.0, specified: true }
