@@ -211,6 +211,9 @@ in {
     if [ -z "''${VK_DRIVER_FILES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then
       export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json
     fi
+    export MALLOC_ARENA_MAX="''${MALLOC_ARENA_MAX:-2}"
+    export MALLOC_MMAP_THRESHOLD_="''${MALLOC_MMAP_THRESHOLD_:-131072}"
+    export MALLOC_TRIM_THRESHOLD_="''${MALLOC_TRIM_THRESHOLD_:-131072}"
     echo "hemorrhagic devenv ready ($(blood --version 2>/dev/null || echo blood))"
   '';
 }

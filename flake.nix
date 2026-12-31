@@ -257,6 +257,9 @@
         if [ -z "\''${VK_DRIVER_FILES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then
           export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json
         fi
+        export MALLOC_ARENA_MAX="\''${MALLOC_ARENA_MAX:-2}"
+        export MALLOC_MMAP_THRESHOLD_="\''${MALLOC_MMAP_THRESHOLD_:-131072}"
+        export MALLOC_TRIM_THRESHOLD_="\''${MALLOC_TRIM_THRESHOLD_:-131072}"
         export PATH="${pkgs.poppler-utils}/bin\''${PATH:+:\$PATH}"
         export LD_LIBRARY_PATH="${lib.getLib pkgs.vulkan-loader}/lib:/run/opengl-driver/lib\''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
         exec "$out/bin/.hemorrhagic-unwrapped" "\$@"
@@ -326,6 +329,9 @@
         if [ -z "''${VK_DRIVER_FILES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then
           export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json
         fi
+        export MALLOC_ARENA_MAX="''${MALLOC_ARENA_MAX:-2}"
+        export MALLOC_MMAP_THRESHOLD_="''${MALLOC_MMAP_THRESHOLD_:-131072}"
+        export MALLOC_TRIM_THRESHOLD_="''${MALLOC_TRIM_THRESHOLD_:-131072}"
       '';
     };
   };
