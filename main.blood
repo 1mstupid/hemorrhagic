@@ -569,8 +569,8 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.col("shell", ui.Box { w: .Fill, h: .Hug, gap: 4.0, snap: true, style: shell_style }) { v =>
             // 1. Borderless Direct Search Bar (aligns icon column with rows below)
             v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 11.0, snap: true, style: bar_style }) { v =>
-                v.row("sico", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, snap: true }) { v =>
-                    v.text("ico", "", search_icon)
+                v.row("sico", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .End, snap: true }) { v =>
+                    v.text("ico", " ", search_icon)
                 }
                 v.field(
                     "search",
@@ -639,8 +639,10 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
                                         }
                                     }
                                 } else {
-                                    v.row("ic", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, snap: true }) { v =>
-                                        v.text("ict", entry_icon(row_e), ic_st)
+                                    // pkg/ui clips a text run to its advance (one 0.6em cell), but Nerd Font
+                                    // ink is up to 1em wide: the trailing space buys the second cell.
+                                    v.row("ic", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .End, snap: true }) { v =>
+                                        v.text("ict", "${entry_icon(row_e)} ", ic_st)
                                     }
                                 }
                                 v.row("tw", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: clip_box }) { v =>
