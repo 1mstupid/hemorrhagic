@@ -135,6 +135,8 @@ pub struct Index {
     pub clipboard: Vec<Entry> = []
     pub processes: Vec<Entry> = []
     pub emojis: Vec<Entry> = []
+    pub path_bins: Vec<str> = []
+    pub shell_history: Vec<str> = []
     pub user_bangs: Vec<Bang> = []
     pub pins: Vec<PinItem> = []
     pub frecency: Frecency = Frecency {}
@@ -1101,6 +1103,7 @@ pub fn build_static_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     let music = scan_music()
     let actions = build_shell_actions(home)
     let emojis = build_emoji_entries()
+    let path_bins = scan_path_bins()
     let user_bangs = scan_user_bangs(home)
     let pins = load_pins(home)
     let frecency = load_frecency(home)
@@ -1119,6 +1122,8 @@ pub fn build_static_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         clipboard: []
         processes: []
         emojis
+        path_bins
+        shell_history: []
         user_bangs
         pins
         frecency

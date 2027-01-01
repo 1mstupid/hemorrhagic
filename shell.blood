@@ -1,0 +1,233 @@
+namespace hemorrhagic
+
+// Shell scope autocompletion helpers:
+//   - Static `$PATH` + builtin binary scanner (compact, refreshed with static index)
+//   - Lazy zsh/bash history parser (`$HISTFILE` / `~/.zsh_history` / `~/.bash_history`)
+//   - Live trailing path-argument splitter & formatter (`~/`, `/`, `./`, `../`)
+
+pub const SHELL_HISTORY_MAX: u64 = 2000u64
+
+priv const SHELL_BUILTINS: [str; 10] = [
+    "cd", "export", "unset", "alias", "echo", "kill", "fg", "bg", "source", "exec",
+]
+
+pub struct ShellPathArg {
+    pub prefix: str
+    pub dir: str
+    pub filter: str
+    pub raw_dir_prefix: str
+}
+
+priv fn strip_zsh_history_prefix(line: str) -> str {
+    if !line.starts_with(": ") { return line.clone() }
+    let semi = line.find(";") catch { NotFound {} => return line.clone() }
+    if semi <= 2u64 { return line.clone() }
+    for i in 2..semi {
+        let b = line.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || b == 58u8 || b == 32u8
+        if !ok { return line.clone() }
+    }
+    line[(semi + 1u64)..line.len()].clone()
+}
+
+pub fn parse_shell_history_bytes(data: [u8], max_entries: u64) -> Vec<str> {
+    if data.len() == 0u64 || max_entries == 0u64 { return [] }
+    let text = std.text.from_utf8_lossy(data)
+    let logical: Vec<str> = []
+    let acc = ""
+    let continuing = false
+
+    for raw_ln in text.lines() {
+        let ln = if raw_ln.ends_with("\r") { raw_ln[0..(raw_ln.len() - 1u64)] } else { raw_ln }
+        let has_cont = ln.ends_with("\\")
+        let body = if has_cont { ln[0..(ln.len() - 1u64)] } else { ln }
+        if continuing {
+            if !acc.is_empty() && !body.is_empty() {
+                acc.push(" ")
+            }
+            acc.push(body)
+        } else {
+            acc = body.clone()
+        }
+        if has_cont {
+            continuing = true
+        } else {
+            continuing = false
+            let cleaned = strip_zsh_history_prefix(acc).trim().clone()
+            if !cleaned.is_empty() {
+                logical.push(move cleaned)
+            }
+            acc = ""
+        }
+    }
+    if continuing && !acc.is_empty() {
+        let cleaned = strip_zsh_history_prefix(acc).trim().clone()
+        if !cleaned.is_empty() {
+            logical.push(move cleaned)
+        }
+    }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let i = logical.len()
+    while i > 0u64 && out.len() < max_entries {
+        i -= 1u64
+        let cmd = logical[i]
+        if !seen.contains(cmd) {
+            seen.insert(cmd.clone())
+            out.push(cmd.clone())
+        }
+    }
+    out
+}
+
+pub fn scan_shell_history(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("HISTFILE") is .Some(hf) && !hf.trim().is_empty() {
+        candidates.push(hf.trim().clone())
+    }
+    if !home.is_empty() {
+        candidates.push("${home}/.zsh_history")
+        candidates.push("${home}/.bash_history")
+    }
+    for path in candidates {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 2097152u64) catch {
+            std.sys.IoError { .. } => continue
+        }
+        if bytes.len() > 0u64 {
+            return parse_shell_history_bytes(bytes.view_of(), SHELL_HISTORY_MAX)
+        }
+    }
+    []
+}
+
+pub fn scan_path_bins() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for b in SHELL_BUILTINS {
+        seen.insert(b.clone())
+        out.push(b.clone())
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let seen_dirs: Set<str> = Set.new()
+    for raw_dir in path_env.split(":") {
+        let dir = raw_dir.trim()
+        if dir.is_empty() || seen_dirs.contains(dir) { continue }
+        seen_dirs.insert(dir.clone())
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for de in entries {
+            if de.name.is_empty() || de.name == "." || de.name == ".." { continue }
+            if de.kind is std.sys.FileKind.Dir { continue }
+            if !seen.contains(de.name) {
+                seen.insert(de.name.clone())
+                out.push(de.name.clone())
+            }
+        }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn trim_trailing_slashes_keep_root(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    p[0..end].clone()
+}
+
+pub fn split_shell_path_arg(term: str, home: str) -> Option<ShellPathArg> {
+    let last_sp = term.len()
+    let i = term.len()
+    while i > 0u64 {
+        i -= 1u64
+        if term.byte(i) == 32u8 {
+            last_sp = i
+            break
+        }
+    }
+    if last_sp >= term.len() || last_sp + 1u64 >= term.len() {
+        return .None
+    }
+    let prefix = term[0..(last_sp + 1u64)].clone()
+    let tok = term[(last_sp + 1u64)..term.len()]
+    let is_path = tok == "~" || tok == "." || tok == ".."
+        || tok.starts_with("~/") || tok.starts_with("/")
+        || tok.starts_with("./") || tok.starts_with("../")
+    if !is_path { return .None }
+
+    if tok.ends_with("/") || tok == "~" || tok == "." || tok == ".." {
+        let dir = trim_trailing_slashes_keep_root(expand_home(tok, home))
+        let raw_dir_prefix = if tok.ends_with("/") { tok.clone() } else { "${tok}/" }
+        return .Some(ShellPathArg { prefix, dir, filter: "", raw_dir_prefix })
+    }
+
+    let slash = tok.len()
+    let j = tok.len()
+    while j > 0u64 {
+        j -= 1u64
+        if tok.byte(j) == 47u8 {
+            slash = j
+            break
+        }
+    }
+    if slash >= tok.len() { return .None }
+    let raw_dir_prefix = tok[0..(slash + 1u64)].clone()
+    let dir_raw = if slash == 0u64 { "/" } else { tok[0..slash].clone() }
+    let dir = trim_trailing_slashes_keep_root(expand_home(dir_raw, home))
+    let filter = tok[(slash + 1u64)..tok.len()].clone()
+    .Some(ShellPathArg { prefix, dir, filter, raw_dir_prefix })
+}
+
+pub fn format_shell_completion_cmd(pa: ShellPathArg, name: str, is_dir: bool) -> str {
+    let tail = if is_dir { "${name}/" } else { name.clone() }
+    "${pa.prefix}${pa.raw_dir_prefix}${tail}"
+}
+
+test "parse_shell_history_bytes handles zsh extended format, semicolons, continuations, MRU dedup, and invalid UTF-8" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(": 1700000001:0;git status\n")
+    raw.push_str(": 1700000002:0;echo a; echo b\n")
+    raw.push_str(": 1700000003:0;echo line1\\\nline2\n")
+    raw.push_str("plain_cmd --flag\n")
+    // Duplicate of earlier command must win MRU slot 0
+    raw.push_str(": 1700000004:0;git status\n")
+    // Line containing invalid UTF-8 byte 0xff must not crash
+    raw.push_str(": 1700000005:0;printf ")
+    raw.push_byte(255u8)
+    raw.push_str("ok\n")
+
+    let hist = parse_shell_history_bytes(raw.view_of(), 100u64)
+    assert hist.len() == 5u64
+    assert hist[0].starts_with("printf ")
+    assert hist[1] == "git status"
+    assert hist[2] == "plain_cmd --flag"
+    assert hist[3] == "echo line1 line2"
+    assert hist[4] == "echo a; echo b"
+
+    // Respects max_entries cap keeping most recent
+    let capped = parse_shell_history_bytes(raw.view_of(), 2u64)
+    assert capped.len() == 2u64 && capped[1] == "git status"
+}
+
+test "split_shell_path_arg and format_shell_completion_cmd handle ~/, /, ./, ../ arguments" {
+    assert split_shell_path_arg("nvim", "/home/waltz") is .None
+    assert split_shell_path_arg("git commit -m foo", "/home/waltz") is .None
+
+    let .Some(pa1) = split_shell_path_arg("mpv ~/Vid", "/home/waltz") else { assert false; return }
+    assert pa1.prefix == "mpv " && pa1.dir == "/home/waltz" && pa1.filter == "Vid"
+    assert format_shell_completion_cmd(pa1, "Videos", true) == "mpv ~/Videos/"
+    assert format_shell_completion_cmd(pa1, "clip.mp4", false) == "mpv ~/clip.mp4"
+
+    let .Some(pa2) = split_shell_path_arg("cat ~/Projects/hem/", "/home/waltz") else { assert false; return }
+    assert pa2.prefix == "cat " && pa2.dir == "/home/waltz/Projects/hem" && pa2.filter.is_empty()
+    assert format_shell_completion_cmd(pa2, "main.blood", false) == "cat ~/Projects/hem/main.blood"
+
+    let .Some(pa3) = split_shell_path_arg("ls /etc/nix", "/home/waltz") else { assert false; return }
+    assert pa3.dir == "/etc" && pa3.filter == "nix"
+    assert format_shell_completion_cmd(pa3, "nixos", true) == "ls /etc/nixos/"
+
+    let .Some(pa4) = split_shell_path_arg("bat ./src/ma", "/home/waltz") else { assert false; return }
+    assert pa4.dir == "./src" && pa4.filter == "ma"
+    assert format_shell_completion_cmd(pa4, "main.rs", false) == "bat ./src/main.rs"
+}
