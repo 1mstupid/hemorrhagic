@@ -1,6 +1,6 @@
 # Hemorrhagic
 
-Minimal, native Wayland (`wlr-layer-shell`) desktop launcher written in [Blood](https://github.com/anomalyco/blood) (`v0.0.26`).
+Minimal, native Wayland (`wlr-layer-shell`) desktop launcher written in [Blood](https://github.com/anomalyco/blood) (`v0.0.30`).
 
 Initial state is a blank matte floating pill (`Maple Mono NL NF`, themed from `~/.local/state/colors.ini`); results unfurl smoothly inside the same rounded card with pill row highlights when typing, activating a scope chord, or peeking with `Down`.
 

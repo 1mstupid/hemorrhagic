@@ -13,14 +13,14 @@
     pkgs = import nixpkgs {inherit system;};
     inherit (pkgs) lib;
 
-    # Blood pre-alpha v0.0.26 prebuilt Linux x86_64 toolchain (blood + std-store).
+    # Blood pre-alpha v0.0.30 prebuilt Linux x86_64 toolchain (blood + std-store).
     blood = pkgs.stdenv.mkDerivation {
       pname = "blood";
-      version = "0.0.26";
+      version = "0.0.30";
 
       src = pkgs.fetchurl {
-        url = "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz";
-        sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6";
+        url = "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz";
+        sha256 = "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab";
       };
 
       nativeBuildInputs = [pkgs.autoPatchelfHook];
@@ -192,7 +192,7 @@
 
       outputHashAlgo = "sha256";
       outputHashMode = "recursive";
-      outputHash = "sha256-eWNxPfKLderjqLVB9m+IMzflA3bfjMZNzmVDSfitgM0=";
+      outputHash = "sha256-n5rxlXp7v4zBibdzvJMS5CuH13LyH47eyqOeOg5PTec=";
 
       buildPhase = ''
         export HOME="$TMPDIR/home"
