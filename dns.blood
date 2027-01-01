@@ -1,0 +1,97 @@
+namespace hemorrhagic
+
+// Non-blocking background DNS site detection powered by Blood's native `std.sys.Dns`.
+// Probing runs on a dedicated worker task with generation coalescing and a bounded
+// in-memory cache so UI typing stays sub-millisecond and idle RAM stays flat.
+
+pub const DNS_DEBOUNCE_NS: u64 = 120000000u64 // 120ms typing debounce before probing uncached host
+pub const DNS_CACHE_MAX: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum DnsOutcome {
+    Found
+    NotFound
+    Transient
+}
+
+pub struct DnsReq {
+    pub gen: u64
+    pub host: str
+}
+
+pub struct DnsRes {
+    pub gen: u64
+    pub host: str
+    pub outcome: DnsOutcome
+}
+
+pub fn dns_probe_host(host: str) -> DnsOutcome needs { std.sys.Dns } {
+    let addrs = std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.NotFound { .. } => return .NotFound
+        std.sys.DnsError.InvalidHost { .. } => return .NotFound
+        std.sys.DnsError.TemporaryFailure { .. } => return .Transient
+        std.sys.DnsError.ServerFailure { .. } => return .Transient
+        std.sys.DnsError.OutOfMemory { .. } => return .Transient
+        std.sys.DnsError.Platform { .. } => return .Transient
+    }
+    if addrs.len() > 0u64 { .Found } else { .NotFound }
+}
+
+pub fn dns_cache_put(mut cache: Map<str, bool>, host: str, resolved: bool) {
+    if !cache.contains(host) && cache.len() >= DNS_CACHE_MAX {
+        cache = Map.new()
+    }
+    cache.insert(host.clone(), resolved)
+}
+
+pub fn dns_worker_loop(
+    req_ch: std.sync.Channel<DnsReq>,
+    res_ch: std.sync.Channel<DnsRes>,
+    latest_gen: std.sync.Atomic<u64>,
+) needs { std.sys.Dns } {
+    loop {
+        let first = req_ch.recv() catch { std.sync.ChannelClosed {} => break }
+        // Coalesce burst typing requests so we only probe the newest host.
+        let cur = move first
+        loop {
+            match req_ch.try_recv() {
+                .Ok(newer) => cur = move newer
+                .Err(_) => break
+            }
+        }
+        if cur.gen != latest_gen.load(.Acquire) {
+            continue
+        }
+        let outcome = dns_probe_host(cur.host)
+        if cur.gen == latest_gen.load(.Acquire) {
+            let _ = res_ch.try_send(DnsRes {
+                gen: cur.gen
+                host: cur.host.clone()
+                outcome
+            })
+        }
+    }
+}
+
+test "dns_probe_host distinguishes Found, NotFound, and Transient using Dns.Memory" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("comix.st", ["1.2.3.4"])
+        std.sys.DnsTable.set_error("missing.nope", std.sys.DnsError.NotFound { host: "missing.nope" })
+        std.sys.DnsTable.set_error("offline.al", std.sys.DnsError.TemporaryFailure { host: "offline.al" })
+
+        assert dns_probe_host("comix.st") is .Found
+        assert dns_probe_host("missing.nope") is .NotFound
+        assert dns_probe_host("offline.al") is .Transient
+    }
+}
+
+test "dns_cache_put enforces DNS_CACHE_MAX bound and preserves newest entry" {
+    let cache: Map<str, bool> = Map.new()
+    for i in 0..DNS_CACHE_MAX {
+        dns_cache_put(mut cache, "h${i}.test", true)
+    }
+    assert cache.len() == DNS_CACHE_MAX
+    dns_cache_put(mut cache, "fresh.st", true)
+    assert cache.len() == 1u64
+    assert (cache.get("fresh.st") catch { NotFound {} => false }) == true
+}

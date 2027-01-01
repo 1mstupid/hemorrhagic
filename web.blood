@@ -24,20 +24,6 @@ pub struct Bookmark {
     pub folder: str
 }
 
-priv const KNOWN_TLDS: [str; 53] = [
-    "com", "org", "net", "io", "dev", "app", "ai", "gg", "co", "edu", "gov",
-    "tv", "me", "xyz", "to", "moe", "fm", "is", "it",
-    "es", "pt", "uk", "de", "fr", "jp", "br", "ca", "au", "nl", "se",
-    "ch", "eu", "in", "kr", "cn", "nz", "be", "at", "dk", "no", "fi", "cz",
-    "info", "wiki", "cloud", "site", "page", "pro", "tech", "live", "news",
-    "local", "lan",
-]
-
-// Code/file extensions that are also ccTLDs: only treat as URL when a `/` path is present (e.g. `docs.rs/serde`).
-priv const AMBIGUOUS_FILE_TLDS: [str; 5] = [
-    "rs", "sh", "so", "cc", "pl",
-]
-
 pub fn default_bangs() -> Vec<Bang> {
     [
         Bang { key: "g",    name: "Google",         url: "https://www.google.com/search?q=%s" },
@@ -144,23 +130,35 @@ priv fn is_valid_host_label(lbl: str) -> bool {
     true
 }
 
-priv fn is_known_tld(tld: str) -> bool {
-    let low = std.text.ascii_lower_str(tld)
-    for k in KNOWN_TLDS {
-        if low == k { return true }
+priv fn is_alpha_tld(tld: str) -> bool {
+    if tld.len() < 2u64 || tld.len() > 63u64 { return false }
+    for i in 0..tld.len() {
+        let b = tld.byte(i)
+        if b < 97u8 || b > 122u8 { return false }
     }
-    false
+    true
 }
 
-priv fn is_ambiguous_file_tld(tld: str) -> bool {
-    let low = std.text.ascii_lower_str(tld)
-    for k in AMBIGUOUS_FILE_TLDS {
-        if low == k { return true }
-    }
-    false
+priv fn starts_with_scope_sigil(t: str) -> bool {
+    if t.is_empty() { return false }
+    let b = t.byte(0u64)
+    b == 47u8 || b == 126u8 || b == 64u8 || b == 35u8 || b == 33u8
+        || b == 37u8 || b == 36u8 || b == 63u8 || b == 58u8 || b == 62u8
 }
 
-pub fn looks_like_url(raw: str) -> bool {
+priv fn authority_of_bare(s: str) -> str {
+    let end = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+pub fn looks_like_explicit_url(raw: str) -> bool {
     let t = raw.trim()
     if t.is_empty() || has_whitespace(t) { return false }
     let low = std.text.ascii_lower_str(t)
@@ -176,15 +174,57 @@ pub fn looks_like_url(raw: str) -> bool {
     let host = host_of_bare(low)
     if host == "localhost" || is_ipv4(host) { return true }
     if host.ends_with(".ts.net") && host.len() > 7u64 { return true }
+    if host.ends_with(".local") && host.len() > 6u64 { return true }
+    if host.ends_with(".lan") && host.len() > 4u64 { return true }
+    false
+}
+
+pub fn looks_like_url(raw: str) -> bool {
+    looks_like_explicit_url(raw)
+}
+
+pub fn extract_bare_domain_candidate(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || has_whitespace(t) || starts_with_scope_sigil(t) { return .None }
+    if looks_like_explicit_url(t) { return .None }
+    let low = std.text.ascii_lower_str(t)
+    let auth = authority_of_bare(low)
+    if auth.is_empty() { return .None }
+    let colon = auth.find(":") catch { NotFound {} => auth.len() }
+    let host = if colon < auth.len() {
+        let port_str = auth[(colon + 1u64)..auth.len()]
+        if port_str.is_empty() || port_str.contains(":") { return .None }
+        let port = std.num.parse_u64(port_str) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if port == 0u64 || port > 65535u64 { return .None }
+        auth[0..colon].clone()
+    } else {
+        auth
+    }
+    if host.len() > 253u64 { return .None }
     let labels = host.split(".")
-    if labels.len() < 2u64 { return false }
+    if labels.len() < 2u64 { return .None }
     for l in labels {
-        if !is_valid_host_label(l) { return false }
+        if !is_valid_host_label(l) { return .None }
     }
     let tld = labels[labels.len() - 1u64]
-    if is_known_tld(tld) { return true }
-    if is_ambiguous_file_tld(tld) && low.contains("/") { return true }
-    false
+    if !is_alpha_tld(tld) { return .None }
+    .Some(move host)
+}
+
+pub fn build_confirmed_domain_match(raw: str) -> WebMatch {
+    let t = raw.trim()
+    let url = normalize_url(t)
+    let title = domain_of(url)
+    WebMatch {
+        title
+        subtitle: url.clone()
+        url
+        is_direct_url: true
+        bang_name: "Open URL"
+    }
 }
 
 pub fn normalize_url(raw: str) -> str {
@@ -336,27 +376,50 @@ pub fn decode_html_entities(s: str) -> str {
         .replace("&amp;", "&")
 }
 
-test "web URL detection handles 1-dot domains, IPv4:port, Tailscale, and shorthands" {
-    assert looks_like_url("github.com")
-    assert looks_like_url("reddit.com")
-    assert looks_like_url("100.117.26.7:8085")
-    assert looks_like_url("localhost:8085/unread")
-    assert looks_like_url("box.tail123.ts.net:3000")
-    assert looks_like_url("r/nixos")
-    assert looks_like_url("gh/anomalyco/blood")
-    assert !looks_like_url("notes.txt")
-    assert !looks_like_url("shell.qml")
-    assert !looks_like_url("main.rs")
-    assert !looks_like_url("build.sh")
-    assert !looks_like_url("libfoo.so")
-    assert !looks_like_url("parser.cc")
-    assert !looks_like_url("script.pl")
-    assert looks_like_url("docs.rs/serde")
-    assert looks_like_url("https://docs.rs")
-    assert !looks_like_url("firefox")
-    assert normalize_url("github.com") == "https://github.com"
-    assert normalize_url("100.117.26.7:8085") == "http://100.117.26.7:8085"
-    assert normalize_url("r/nixos") == "https://www.reddit.com/r/nixos"
-    assert normalize_url("gh/anomalyco/blood") == "https://github.com/anomalyco/blood"
+test "explicit URLs stay synchronous while bare domains extract strictly for async DNS" {
+    // Explicit URLs (instant, synchronous)
+    assert looks_like_explicit_url("https://docs.rs")
+    assert looks_like_explicit_url("http://example.org/a")
+    assert looks_like_explicit_url("100.117.26.7:8085")
+    assert looks_like_explicit_url("localhost:8085/unread")
+    assert looks_like_explicit_url("box.tail123.ts.net:3000")
+    assert looks_like_explicit_url("printer.local")
+    assert looks_like_explicit_url("router.lan")
+    assert looks_like_explicit_url("r/nixos")
+    assert looks_like_explicit_url("gh/anomalyco/blood")
+    assert !looks_like_explicit_url("github.com")
+    assert !looks_like_explicit_url("comix.st")
+    assert !looks_like_explicit_url("madokami.al")
+    assert !looks_like_explicit_url("main.rs")
+
+    // Bare domain candidates for async DNS
+    assert extract_bare_domain_candidate("comix.st") is .Some("comix.st")
+    assert extract_bare_domain_candidate("madokami.al") is .Some("madokami.al")
+    assert extract_bare_domain_candidate("COmix.ST/manga/1?p=2") is .Some("comix.st")
+    assert extract_bare_domain_candidate("madokami.al:8443/list") is .Some("madokami.al")
+    assert extract_bare_domain_candidate("github.com") is .Some("github.com")
+    assert extract_bare_domain_candidate("main.rs") is .Some("main.rs")
+
+    // Rejected non-domains (never hit DNS)
+    assert extract_bare_domain_candidate("https://comix.st") is .None
+    assert extract_bare_domain_candidate("localhost:8085") is .None
+    assert extract_bare_domain_candidate("100.117.26.7:8085") is .None
+    assert extract_bare_domain_candidate("v1.2") is .None
+    assert extract_bare_domain_candidate("0.0.30") is .None
+    assert extract_bare_domain_candidate("a.b") is .None
+    assert extract_bare_domain_candidate("foo.") is .None
+    assert extract_bare_domain_candidate(".hidden") is .None
+    assert extract_bare_domain_candidate("foo..bar") is .None
+    assert extract_bare_domain_candidate("bad_host.com") is .None
+    assert extract_bare_domain_candidate("comix.st:99999") is .None
+    assert extract_bare_domain_candidate("comix.st:0") is .None
+    assert extract_bare_domain_candidate("f comix.st") is .None
+    assert extract_bare_domain_candidate("/etc/hosts.conf") is .None
+    assert extract_bare_domain_candidate("~/notes.md") is .None
+    assert extract_bare_domain_candidate("@comix.st") is .None
+    assert extract_bare_domain_candidate("firefox") is .None
+
+    let wm = build_confirmed_domain_match("comix.st/manga/1")
+    assert wm.is_direct_url && wm.title == "comix.st" && wm.url == "https://comix.st/manga/1"
     assert match_web_direct("yt rust") is .Some(m) && m.bang_name == "YouTube"
 }

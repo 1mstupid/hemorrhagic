@@ -1176,7 +1176,7 @@ test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
     let r3 = rank_scoped(mut m, idx, .Files, "notes", [], 0i64, 10u64)
     assert r3.len() == 1u64 && r3[0].title == "notes.pdf"
 
-    let r4 = rank_all(mut m, idx, "github.com", [], 10u64)
+    let r4 = rank_all(mut m, idx, "https://github.com", [], 10u64)
     assert r4.len() >= 1u64 && r4[0].kind is .Web && r4[0].value == "https://github.com"
 
     let r5 = rank_all(mut m, idx, "#salt", [], 10u64)
