@@ -6,8 +6,8 @@ namespace hemorrhagic
 
 @derive(Copy, Eq, Show)
 pub enum IpcCmd {
-    Toggle
-    Show
+    Toggle { scope: QueryMode, hints: bool }
+    Show { scope: QueryMode, hints: bool }
     Hide
     Reload
     Quit
@@ -20,11 +20,116 @@ pub fn ipc_socket_path() -> str needs { std.sys.Env } {
     "/tmp/hemorrhagic.sock"
 }
 
+pub fn parse_ipc_scope(raw: str) -> Option<QueryMode> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "unified" => .Some(.Unified)
+        "windows" => .Some(.Windows)
+        "win" => .Some(.Windows)
+        "tabs" => .Some(.Tabs)
+        "tab" => .Some(.Tabs)
+        "files" => .Some(.Files)
+        "fil" => .Some(.Files)
+        "bookmarks" => .Some(.Bookmarks)
+        "bmk" => .Some(.Bookmarks)
+        "apps" => .Some(.Apps)
+        "app" => .Some(.Apps)
+        "music" => .Some(.Music)
+        "mus" => .Some(.Music)
+        "actions" => .Some(.Actions)
+        "act" => .Some(.Actions)
+        "clipboard" => .Some(.Clipboard)
+        "clip" => .Some(.Clipboard)
+        "clp" => .Some(.Clipboard)
+        "processes" => .Some(.Processes)
+        "procs" => .Some(.Processes)
+        "prc" => .Some(.Processes)
+        "emoji" => .Some(.Emoji)
+        "emj" => .Some(.Emoji)
+        "ophelia" => .Some(.Ophelia)
+        "ask" => .Some(.Ophelia)
+        "shell" => .Some(.Shell)
+        "cmd" => .Some(.Shell)
+        _ => .None
+    }
+}
+
+pub fn ipc_scope_token(scope: QueryMode) -> str {
+    match scope {
+        .Unified => "unified"
+        .Windows => "windows"
+        .Tabs => "tabs"
+        .Files => "files"
+        .Bookmarks => "bookmarks"
+        .Apps => "apps"
+        .Music => "music"
+        .Actions => "actions"
+        .Clipboard => "clipboard"
+        .Processes => "processes"
+        .Emoji => "emoji"
+        .Ophelia => "ophelia"
+        .PathBrowse => "files"
+        .Shell => "shell"
+    }
+}
+
+pub fn format_ipc_cmd(verb: str, scope: QueryMode, hints: bool) -> str {
+    let out = std.text.ascii_lower_str(verb.trim())
+    if !(scope is .Unified) {
+        out.push(" ")
+        out.push(ipc_scope_token(scope))
+    }
+    if hints {
+        out.push(" hints")
+    }
+    out
+}
+
+pub fn parse_cli_scope_hints(args: [str]) -> (QueryMode, bool) {
+    let scope = QueryMode.Unified
+    let hints = false
+    for arg in args {
+        let low = std.text.ascii_lower_str(arg.trim())
+        if low.is_empty() { continue }
+        if low == "--hints" || low == "hints" {
+            hints = true
+        } else if parse_ipc_scope(low) is .Some(sc) {
+            scope = sc
+        }
+    }
+    (scope, hints)
+}
+
 pub fn parse_ipc_cmd(raw: str) -> Option<IpcCmd> {
     let t = std.text.ascii_lower_str(raw.trim())
-    match t {
-        "toggle" => .Some(.Toggle)
-        "show" => .Some(.Show)
+    if t.is_empty() { return .None }
+    let toks: Vec<str> = []
+    for part in t.split(" ") {
+        let p = part.trim()
+        if !p.is_empty() { toks.push(p.clone()) }
+    }
+    if toks.len() == 0u64 { return .None }
+    let verb = toks[0]
+    if verb == "toggle" || verb == "show" {
+        let scope = QueryMode.Unified
+        let hints = false
+        for i in 1..toks.len() {
+            let tok = toks[i]
+            if tok == "hints" || tok == "--hints" {
+                hints = true
+            } else if parse_ipc_scope(tok) is .Some(sc) {
+                scope = sc
+            } else {
+                return .None
+            }
+        }
+        return if verb == "toggle" {
+            .Some(.Toggle { scope, hints })
+        } else {
+            .Some(.Show { scope, hints })
+        }
+    }
+    if toks.len() > 1u64 { return .None }
+    match verb {
         "hide" => .Some(.Hide)
         "reload" => .Some(.Reload)
         "quit" => .Some(.Quit)
@@ -96,11 +201,41 @@ pub fn drain_ipc_commands(listener: std.os.Fd) -> Option<IpcCmd> needs { std.sys
     last
 }
 
-test "parse_ipc_cmd parses all daemon commands" {
-    assert parse_ipc_cmd("toggle\n") is .Some(.Toggle)
-    assert parse_ipc_cmd("SHOW") is .Some(.Show)
+test "parse_ipc_cmd and CLI args handle scopes, aliases, and hints flag" {
+    assert parse_ipc_cmd("toggle\n") is .Some(.Toggle { scope: .Unified, hints: false })
+    assert parse_ipc_cmd("SHOW") is .Some(.Show { scope: .Unified, hints: false })
+    assert parse_ipc_cmd("toggle windows hints") is .Some(.Toggle { scope: .Windows, hints: true })
+    assert parse_ipc_cmd("toggle --hints win") is .Some(.Toggle { scope: .Windows, hints: true })
+    assert parse_ipc_cmd("show clipboard") is .Some(.Show { scope: .Clipboard, hints: false })
+    assert parse_ipc_cmd("show clip --hints") is .Some(.Show { scope: .Clipboard, hints: true })
+    assert parse_ipc_cmd("toggle hints") is .Some(.Toggle { scope: .Unified, hints: true })
     assert parse_ipc_cmd("hide") is .Some(.Hide)
     assert parse_ipc_cmd("reload") is .Some(.Reload)
     assert parse_ipc_cmd("quit") is .Some(.Quit)
     assert parse_ipc_cmd("ping") is .None
+    assert parse_ipc_cmd("toggle bogusscope") is .None
+
+    assert parse_ipc_scope("tabs") is .Some(.Tabs)
+    assert parse_ipc_scope("fil") is .Some(.Files)
+    assert parse_ipc_scope("bmk") is .Some(.Bookmarks)
+    assert parse_ipc_scope("app") is .Some(.Apps)
+    assert parse_ipc_scope("mus") is .Some(.Music)
+    assert parse_ipc_scope("act") is .Some(.Actions)
+    assert parse_ipc_scope("procs") is .Some(.Processes)
+    assert parse_ipc_scope("emj") is .Some(.Emoji)
+    assert parse_ipc_scope("ask") is .Some(.Ophelia)
+    assert parse_ipc_scope("cmd") is .Some(.Shell)
+
+    let wire = format_ipc_cmd("toggle", .Windows, true)
+    assert parse_ipc_cmd(wire) is .Some(.Toggle { scope: .Windows, hints: true })
+
+    let a1: Vec<str> = ["windows", "--hints"]
+    let (s1, h1) = parse_cli_scope_hints(a1.view_of())
+    assert (s1 is .Windows) && h1
+    let a2: Vec<str> = ["--hints", "music"]
+    let (s2, h2) = parse_cli_scope_hints(a2.view_of())
+    assert (s2 is .Music) && h2
+    let a3: Vec<str> = []
+    let (s3, h3) = parse_cli_scope_hints(a3.view_of())
+    assert (s3 is .Unified) && !h3
 }

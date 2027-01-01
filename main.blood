@@ -1525,14 +1525,14 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
             if ipc_fired {
                 if drain_ipc_commands(listener) is .Some(cmd) {
                     match cmd {
-                        .Toggle => {
+                        .Toggle { .. } => {
                             if state.visible {
                                 state.hide_requested = true
                             } else {
                                 show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state)
                             }
                         }
-                        .Show => {
+                        .Show { .. } => {
                             if !state.visible {
                                 show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state)
                             }
