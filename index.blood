@@ -354,7 +354,7 @@ pub fn parse_desktop_file_full(raw: str, file_id: str) -> (Option<Entry>, str) {
 
 priv fn insert_app_idx_if_absent(mut m: Map<str, u64>, key: str, idx: u64) {
     if !key.is_empty() && !m.contains(key) {
-        m.insert(key, idx)
+        m.insert(key.clone(), idx)
     }
 }
 
