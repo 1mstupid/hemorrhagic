@@ -198,10 +198,18 @@ pub fn close_helium_tab(cdp_port: u64, tab_id: str) needs { std.sys.Net } {
     let _ = cdp_close_tab(cdp_port, tab_id)
 }
 
-pub fn open_in_editor(path: str) needs { std.sys.Process } {
+pub fn build_editor_command(path: str, is_dir: bool, shell_bin: str) -> (str, str) {
+    let dir = if is_dir { path.clone() } else { parent_of(path) }
+    let sh_bin = if shell_bin.trim().is_empty() { "sh" } else { shell_bin.trim().clone() }
+    let cmd = "alacritty --working-directory ${shell_quote(dir)} -e sh -c 'nvim \"$1\"; exec \"$2\"' _ ${shell_quote(path)} ${shell_quote(sh_bin)}"
+    (dir, cmd)
+}
+
+pub fn open_in_editor(path: str, is_dir: bool) needs { std.sys.Process, std.sys.Env } {
     if path.is_empty() { return }
-    let q = shell_quote(path)
-    spawn_detached("alacritty -e nvim ${q}")
+    let sh_bin = std.sys.Env.var("SHELL") ?? ""
+    let (_, cmd) = build_editor_command(path, is_dir, sh_bin)
+    spawn_detached(cmd)
 }
 
 pub fn open_in_terminal(path: str, is_dir: bool) needs { std.sys.Process } {
@@ -1087,6 +1095,18 @@ pub fn activate_entry(e: Entry, shift_pressed: bool, ctrl_pressed: bool, idx: In
             }
         }
         .Window => {
+            if shift_pressed {
+                if match_window_app_index(e, idx.class_apps) is .Some(app_ix) && app_ix < idx.apps.len() {
+                    let app = idx.apps[app_ix]
+                    if app.extra == "terminal" {
+                        let q = shell_quote(app.value)
+                        spawn_detached("alacritty -e sh -c ${q}")
+                    } else {
+                        spawn_detached(app.value)
+                    }
+                    return
+                }
+            }
             focus_hypr_window(e.value)
         }
         .Tab => {
@@ -1250,4 +1270,17 @@ test "file_type_icon and preview classifiers recognize code, media, archives, an
     assert file_path_to_uri("/home/waltz/doc.pdf") == "file:///home/waltz/doc.pdf"
     assert file_path_to_uri("/home/waltz/My Book (1) #2%.epub") == "file:///home/waltz/My%20Book%20%281%29%20%232%25.epub"
     assert file_path_to_uri("/home/waltz/Analítica.pdf") == "file:///home/waltz/Anal%C3%ADtica.pdf"
+}
+
+test "build_editor_command uses parent dir for files, self dir for dirs, and drops into interactive shell after nvim" {
+    let (d1, cmd1) = build_editor_command("/home/waltz/Projects/hemorrhagic/main.blood", false, "/run/current-system/sw/bin/zsh")
+    assert d1 == "/home/waltz/Projects/hemorrhagic"
+    assert cmd1.contains("--working-directory '/home/waltz/Projects/hemorrhagic'")
+    assert cmd1.contains("nvim \"$1\"; exec \"$2\"")
+    assert cmd1.contains("'/home/waltz/Projects/hemorrhagic/main.blood'")
+    assert cmd1.contains("'/run/current-system/sw/bin/zsh'")
+
+    let (d2, cmd2) = build_editor_command("/home/waltz/Projects/hemorrhagic", true, "")
+    assert d2 == "/home/waltz/Projects/hemorrhagic"
+    assert cmd2.contains("'sh'")
 }

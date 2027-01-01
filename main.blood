@@ -1004,7 +1004,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
                 if e.kind is .File || e.kind is .Dir {
-                    open_in_editor(e.value)
+                    open_in_editor(e.value, e.kind is .Dir)
                     dismiss_or_quit(mut s, mut cmds)
                 }
             }
@@ -1050,9 +1050,10 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .ReloadIndex => {
             s.last_j_ns = 0u64
             s.pal = load_palette(s.idx.home)
-            let (apps, class_icons) = scan_apps_with_icons(s.idx.home)
+            let (apps, class_icons, class_apps) = scan_apps_with_icons(s.idx.home)
             s.idx.apps = move apps
             s.idx.class_icons = move class_icons
+            s.idx.class_apps = move class_apps
             s.icon_failed = Set.new()
             s.idx.files = []
             s.idx.file_arena = std.bytes.Bytes.new()
@@ -1329,9 +1330,10 @@ priv fn refresh_live_state(mut state: AppState, mut sh: ui.Window) needs { std.s
 }
 
 priv fn refresh_static_index(mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
-    let (apps, class_icons) = scan_apps_with_icons(state.idx.home)
+    let (apps, class_icons, class_apps) = scan_apps_with_icons(state.idx.home)
     state.idx.apps = move apps
     state.idx.class_icons = move class_icons
+    state.idx.class_apps = move class_apps
     state.icon_failed = Set.new()
     state.idx.files = []
     state.idx.file_arena = std.bytes.Bytes.new()
@@ -1349,9 +1351,10 @@ priv fn refresh_static_index(mut state: AppState) needs { std.sys.Fs, std.sys.En
 priv fn refresh_one_static_source(mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
     match state.bg_scan_stage {
         0u8 => {
-            let (apps, class_icons) = scan_apps_with_icons(state.idx.home)
+            let (apps, class_icons, class_apps) = scan_apps_with_icons(state.idx.home)
             state.idx.apps = move apps
             state.idx.class_icons = move class_icons
+            state.idx.class_apps = move class_apps
             state.icon_failed = Set.new()
         }
         1u8 => {

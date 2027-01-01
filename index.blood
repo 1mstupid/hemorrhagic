@@ -125,6 +125,7 @@ pub struct Index {
     pub home: str = ""
     pub apps: Vec<Entry> = []
     pub class_icons: Map<str, str> = Map.new()
+    pub class_apps: Map<str, u64> = Map.new()
     pub windows: Vec<Entry> = []
     pub tabs: Vec<Entry> = []
     pub bookmarks: Vec<Entry> = []
@@ -351,7 +352,44 @@ pub fn parse_desktop_file_full(raw: str, file_id: str) -> (Option<Entry>, str) {
     (.Some(move entry), wm_class)
 }
 
-pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>) needs { std.sys.Fs, std.sys.Env } {
+priv fn insert_app_idx_if_absent(mut m: Map<str, u64>, key: str, idx: u64) {
+    if !key.is_empty() && !m.contains(key) {
+        m.insert(key, idx)
+    }
+}
+
+priv fn last_dot_tail(s: str) -> str {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 46u8 {
+            return s[(i + 1u64)..s.len()].clone()
+        }
+    }
+    ""
+}
+
+pub fn match_window_app_index(win: Entry, class_apps: Map<str, u64>) -> Option<u64> {
+    let cls = std.text.ascii_lower_str(win.extra.trim())
+    if !cls.is_empty() {
+        if class_apps.contains(cls) {
+            let ix = class_apps.get(cls) catch { NotFound {} => return .None }
+            return .Some(ix)
+        }
+        let tail = last_dot_tail(cls)
+        if !tail.is_empty() && class_apps.contains(tail) {
+            let ix = class_apps.get(tail) catch { NotFound {} => return .None }
+            return .Some(ix)
+        }
+    }
+    if !win.title_low.is_empty() && class_apps.contains(win.title_low) {
+        let ix = class_apps.get(win.title_low) catch { NotFound {} => return .None }
+        return .Some(ix)
+    }
+    .None
+}
+
+pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>, Map<str, u64>) needs { std.sys.Fs, std.sys.Env } {
     let dirs: Vec<str> = []
     if !home.is_empty() {
         dirs.push("${home}/.local/share/applications")
@@ -371,6 +409,7 @@ pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>) needs { st
     let seen_ids: Set<str> = Set.new()
     let out: Vec<Entry> = []
     let class_icons: Map<str, str> = Map.new()
+    let class_apps: Map<str, u64> = Map.new()
 
     for dir in dirs {
         if seen_dirs.contains(dir) { continue }
@@ -387,31 +426,33 @@ pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>) needs { st
             let (opt, wm_class) = parse_desktop_file_full(txt, de.name)
             if opt is .Some(entry) {
                 seen_ids.insert(de.name.clone())
+                let app_ix = out.len()
+                let wm_low = std.text.ascii_lower_str(wm_class.trim())
+                let id_stem = std.text.ascii_lower_str(stem_of(de.name))
+                let id_tail = last_dot_tail(id_stem)
+                let tlow = std.text.ascii_lower_str(entry.title)
+                let exec_bin = basename_of(entry.value.split(" ")[0])
+                let elow = std.text.ascii_lower_str(exec_bin)
+
+                insert_app_idx_if_absent(mut class_apps, wm_low.clone(), app_ix)
+                insert_app_idx_if_absent(mut class_apps, id_stem.clone(), app_ix)
+                insert_app_idx_if_absent(mut class_apps, id_tail.clone(), app_ix)
+                insert_app_idx_if_absent(mut class_apps, tlow.clone(), app_ix)
+                insert_app_idx_if_absent(mut class_apps, elow.clone(), app_ix)
+
                 if !entry.icon.is_empty() {
-                    if !wm_class.is_empty() {
-                        class_icons.insert(std.text.ascii_lower_str(wm_class), entry.icon.clone())
+                    if !wm_low.is_empty() {
+                        class_icons.insert(wm_low, entry.icon.clone())
                     }
-                    let id_stem = std.text.ascii_lower_str(stem_of(de.name))
                     if !id_stem.is_empty() {
-                        class_icons.insert(id_stem.clone(), entry.icon.clone())
-                        let dot_i = id_stem.len()
-                        while dot_i > 0u64 {
-                            dot_i -= 1u64
-                            if id_stem.byte(dot_i) == 46u8 {
-                                let tail = id_stem[(dot_i + 1u64)..id_stem.len()].clone()
-                                if !tail.is_empty() {
-                                    class_icons.insert(tail, entry.icon.clone())
-                                }
-                                break
-                            }
-                        }
+                        class_icons.insert(id_stem, entry.icon.clone())
                     }
-                    let tlow = std.text.ascii_lower_str(entry.title)
+                    if !id_tail.is_empty() {
+                        class_icons.insert(id_tail, entry.icon.clone())
+                    }
                     if !tlow.is_empty() {
                         class_icons.insert(tlow, entry.icon.clone())
                     }
-                    let exec_bin = basename_of(entry.value.split(" ")[0])
-                    let elow = std.text.ascii_lower_str(exec_bin)
                     if !elow.is_empty() {
                         class_icons.insert(elow, entry.icon.clone())
                     }
@@ -420,11 +461,11 @@ pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>) needs { st
             }
         }
     }
-    (out, class_icons)
+    (out, class_icons, class_apps)
 }
 
 pub fn scan_apps(home: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env } {
-    let (apps, _) = scan_apps_with_icons(home)
+    let (apps, _, _) = scan_apps_with_icons(home)
     apps
 }
 
@@ -599,11 +640,32 @@ priv fn run_cmd_stdout(prog: str, move args: Vec<str>, timeout_ms: u64) -> str n
     out.stdout
 }
 
+priv struct HyprWinSort {
+    pub is_special: bool
+    pub ws_id: i64
+    pub ws_name: str
+    pub hex: str
+    pub entry: Entry
+}
+
+priv fn cmp_hypr_win_sort(a: HyprWinSort, b: HyprWinSort) -> std.Ordering {
+    if a.is_special != b.is_special {
+        return if a.is_special { std.Ordering.Greater } else { std.Ordering.Less }
+    }
+    if !a.is_special {
+        let c_id = a.ws_id.cmp(b.ws_id)
+        if !(c_id is .Equal) { return c_id }
+    }
+    let c_name = a.ws_name.cmp(b.ws_name)
+    if !(c_name is .Equal) { return c_name }
+    a.hex.cmp(b.hex)
+}
+
 pub fn parse_hypr_clients_json(json_text: str) -> Vec<Entry> {
     if json_text.trim().is_empty() { return [] }
     let bytes = std.bytes.of_str(json_text)
     let cur = std.json.Cursor.new(bytes.view_of())
-    let raw_list: Vec<(u64, Entry)> = []
+    let raw_list: Vec<HyprWinSort> = []
     try {
         loop {
             let .Some(item) = cur.next_elem()? else { break }
@@ -618,11 +680,11 @@ pub fn parse_hypr_clients_json(json_text: str) -> Vec<Entry> {
             let cls = item.str_or("class", "")?
             if raw_title.trim().is_empty() && cls.trim().is_empty() { continue }
             let title = if raw_title.trim().is_empty() { cls.clone() } else { raw_title }
-            let fhid = item.u64_or("focusHistoryID", 9999u64)?
-            let ws_name = if item.opt_field("workspace")? is .Some(ws) {
-                ws.str_or("name", "?")?
-            } else {
-                "?"
+            let ws_name = "?"
+            let ws_id: i64 = 0i64
+            if item.opt_field("workspace")? is .Some(ws) {
+                ws_name = ws.str_or("name", "?")?
+                ws_id = ws.i64_or("id", 0i64)?
             }
             let is_special = ws_name.starts_with("special:")
             let ws_disp = if is_special { "sp:${ws_name[8..ws_name.len()]}" } else { "ws ${ws_name}" }
@@ -634,15 +696,15 @@ pub fn parse_hypr_clients_json(json_text: str) -> Vec<Entry> {
             let flt_kw = if floating { " floating flt" } else { "" }
             let sp_kw = if is_special { " special scratch" } else { "" }
             let hay = "${title} ${cls} ws${ws_name}${flt_kw}${sp_kw}"
-            // Alt-tab order: previous window (focusHistoryID=1) first, then 2, 3..., current (0) last.
-            let sort_key = if fhid == 0u64 { 1000000u64 } else { fhid }
-            raw_list.push((sort_key, make_entry(.Window, move title, move sub, move hex, move cls, hay, false, 0u64, false)))
+            let hex_low = std.text.ascii_lower_str(hex)
+            let entry = make_entry(.Window, move title, move sub, move hex, move cls, hay, false, 0u64, false)
+            raw_list.push(HyprWinSort { is_special, ws_id, ws_name, hex: hex_low, entry: move entry })
         }
     } catch { std.json.Bad { .. } => () }
-    raw_list.sort_by { a, b => a.0.cmp(b.0) }
+    raw_list.sort_by { a, b => cmp_hypr_win_sort(a, b) }
     let out: Vec<Entry> = Vec.with_capacity(raw_list.len())
-    for pair in raw_list {
-        out.push(pair.1.clone())
+    for item in raw_list {
+        out.push(item.entry.clone())
     }
     out
 }
@@ -1097,7 +1159,7 @@ pub fn scan_processes() -> Vec<Entry> needs { std.sys.Fs } {
 
 pub fn build_static_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let (apps, class_icons) = scan_apps_with_icons(home)
+    let (apps, class_icons, class_apps) = scan_apps_with_icons(home)
     let (file_arena, files) = scan_files(home, 7u64, 25000u64)
     let bookmarks = scan_bookmarks(home)
     let music = scan_music()
@@ -1112,6 +1174,7 @@ pub fn build_static_index() -> Index needs { std.sys.Fs, std.sys.Env, std.sys.Pr
         home
         apps
         class_icons
+        class_apps
         windows: []
         tabs: []
         bookmarks
@@ -1161,18 +1224,34 @@ test "parse_helium_tabs_json decodes HTML entities and filters non-page targets"
     assert tabs[0].value == "T1"
 }
 
-test "parse_hypr_clients_json sorts previous window (focusHistoryID=1) first and includes floating/special windows" {
-    let sample = "[{\"address\":\"0xaaa\",\"mapped\":true,\"hidden\":false,\"floating\":false,\"title\":\"Current\",\"class\":\"alacritty\",\"focusHistoryID\":0,\"workspace\":{\"name\":\"1\"}},{\"address\":\"0xbbb\",\"mapped\":true,\"hidden\":false,\"floating\":true,\"title\":\"Scratch\",\"class\":\"imv\",\"focusHistoryID\":2,\"workspace\":{\"name\":\"special:magic\"}},{\"address\":\"0xccc\",\"mapped\":true,\"hidden\":false,\"floating\":false,\"title\":\"Previous\",\"class\":\"sioyek\",\"focusHistoryID\":1,\"workspace\":{\"name\":\"3\"}}]"
+test "parse_hypr_clients_json sorts stably by workspace (regular numeric, then special) with hex tie-breaker" {
+    let sample = "[{\"address\":\"0xbbb\",\"mapped\":true,\"hidden\":false,\"floating\":false,\"title\":\"WS2 B\",\"class\":\"alacritty\",\"focusHistoryID\":0,\"workspace\":{\"id\":2,\"name\":\"2\"}},{\"address\":\"0xaaa\",\"mapped\":true,\"hidden\":false,\"floating\":false,\"title\":\"WS2 A\",\"class\":\"alacritty\",\"focusHistoryID\":3,\"workspace\":{\"id\":2,\"name\":\"2\"}},{\"address\":\"0xddd\",\"mapped\":true,\"hidden\":false,\"floating\":true,\"title\":\"Scratch\",\"class\":\"imv\",\"focusHistoryID\":1,\"workspace\":{\"id\":-98,\"name\":\"special:magic\"}},{\"address\":\"0xccc\",\"mapped\":true,\"hidden\":false,\"floating\":false,\"title\":\"WS10\",\"class\":\"helium\",\"focusHistoryID\":2,\"workspace\":{\"id\":10,\"name\":\"10\"}},{\"address\":\"0xeee\",\"mapped\":true,\"hidden\":false,\"floating\":false,\"title\":\"WS1\",\"class\":\"sioyek\",\"focusHistoryID\":4,\"workspace\":{\"id\":1,\"name\":\"1\"}}]"
     let wins = parse_hypr_clients_json(sample)
-    assert wins.len() == 3u64
-    assert wins[0].title == "Previous"
-    assert wins[1].title == "Scratch" && wins[1].subtitle == "imv · flt · sp:magic"
-    assert wins[2].title == "Current"
-    let (wa, wf) = parse_hypr_active_win_origin(sample, "1", "")
-    assert wa == "aaa" && !wf
+    assert wins.len() == 5u64
+    assert wins[0].title == "WS1"
+    assert wins[1].title == "WS2 A"
+    assert wins[2].title == "WS2 B"
+    assert wins[3].title == "WS10"
+    assert wins[4].title == "Scratch" && wins[4].subtitle == "imv · flt · sp:magic"
+
+    let (wa, wf) = parse_hypr_active_win_origin(sample, "2", "")
+    assert wa == "bbb" && !wf
     let mon = "[{\"focused\":true,\"activeWorkspace\":{\"name\":\"1\"},\"specialWorkspace\":{\"name\":\"special:magic\"}}]"
     let (mws, msp) = parse_hypr_monitors_origin(mon)
     assert mws == "1" && msp == "magic"
+}
+
+test "match_window_app_index resolves exact class, dotted tail, title fallback, and unmatched windows" {
+    let ca: Map<str, u64> = Map.new()
+    ca.insert("alacritty", 0u64)
+    ca.insert("helium", 1u64)
+    let w1 = make_entry(.Window, "nvim", "Alacritty · ws 1", "aaa", "Alacritty", "nvim Alacritty", false, 0u64, false)
+    let w2 = make_entry(.Window, "GitHub", "net.imput.helium · ws 2", "bbb", "net.imput.helium", "GitHub net.imput.helium", false, 0u64, false)
+    let w3 = make_entry(.Window, "Custom", "unknown-app · ws 3", "ccc", "unknown-app", "Custom unknown-app", false, 0u64, false)
+
+    assert match_window_app_index(w1, ca) is .Some(0u64)
+    assert match_window_app_index(w2, ca) is .Some(1u64)
+    assert match_window_app_index(w3, ca) is .None
 }
 
 test "parse_lumin_clipboard_json parses text, link, and image entries" {
