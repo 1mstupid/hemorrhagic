@@ -99,6 +99,7 @@ pub struct AppState {
     pub dns_pending_host: str = ""
     pub dns_pending_ns: u64 = 0u64
     pub dns_inflight_host: str = ""
+    pub dns_transient_host: str = ""
     pub shell_history_loaded: bool = false
     pub daemon_mode: bool = false
     pub visible: bool = true
@@ -138,6 +139,23 @@ pub fn select_initial_window_row(results: [Entry], active_win_addr: str) -> u64 
 
 pub fn should_revert_preview_before_exec(chosen: Entry, shift: bool) -> bool {
     (chosen.kind is .Window) && shift
+}
+
+pub fn resolve_exec_scope(scope: QueryMode, query: str) -> QueryMode {
+    let (eff_mode, _) = resolve_mode(scope, query)
+    eff_mode
+}
+
+pub fn finalize_panel_reveal(mut state: AppState, mut scene: ui.Scene<Msg>, init_hints: bool) {
+    state.hint_mode = init_hints && state.results.len() > 0u64
+    scene.invalidate()
+}
+
+pub fn should_schedule_dns_probe(s: AppState, host: str) -> bool {
+    !host.is_empty()
+        && !s.dns_cache.contains(host)
+        && host != s.dns_inflight_host
+        && host != s.dns_transient_host
 }
 
 pub fn resolve_exec_frecency_target(chosen: Entry, scope: QueryMode, shift: bool, idx: Index) -> (Option<Entry>, bool) {
@@ -235,9 +253,18 @@ priv fn recompute(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
 
 pub fn apply_async_dns_update(mut s: AppState, host: str, outcome: DnsOutcome) -> bool needs { std.sys.Fs, std.sys.Env } {
     match outcome {
-        .Found => dns_cache_put(mut s.dns_cache, host, true)
-        .NotFound => dns_cache_put(mut s.dns_cache, host, false)
-        .Transient => return false
+        .Found => {
+            if s.dns_transient_host == host { s.dns_transient_host = "" }
+            dns_cache_put(mut s.dns_cache, host, true)
+        }
+        .NotFound => {
+            if s.dns_transient_host == host { s.dns_transient_host = "" }
+            dns_cache_put(mut s.dns_cache, host, false)
+        }
+        .Transient => {
+            s.dns_transient_host = host.clone()
+            return false
+        }
     }
     if !s.visible || !(outcome is .Found) { return false }
     let (eff_mode, term) = resolve_mode(s.scope, s.query)
@@ -246,9 +273,21 @@ pub fn apply_async_dns_update(mut s: AppState, host: str, outcome: DnsOutcome) -
     if cur_host != host { return false }
     let prev_sel = s.selected
     let prev_scroll = s.scroll_off
+    let has_prev = prev_sel < s.results.len()
+    let prev_kind = if has_prev { s.results[prev_sel].kind } else { EntryKind.App }
+    let prev_val = if has_prev { s.results[prev_sel].value.clone() } else { "" }
     recompute(mut s)
     if s.results.len() > 0u64 {
-        s.selected = if prev_sel < s.results.len() { prev_sel } else { s.results.len() - 1u64 }
+        let next_sel = if prev_sel < s.results.len() { prev_sel } else { s.results.len() - 1u64 }
+        if has_prev {
+            for i in 0..s.results.len() {
+                if s.results[i].kind == prev_kind && s.results[i].value == prev_val {
+                    next_sel = i
+                    break
+                }
+            }
+        }
+        s.selected = next_sel
         s.scroll_off = prev_scroll
         clamp_scroll(mut s)
     }
@@ -284,14 +323,19 @@ priv fn sync_dns_probe(
     if !(eff_mode is .Unified || eff_mode is .Bookmarks) {
         s.dns_pending_host = ""
         s.dns_pending_ns = 0u64
+        s.dns_transient_host = ""
         return
     }
     let .Some(host) = extract_bare_domain_candidate(term) else {
         s.dns_pending_host = ""
         s.dns_pending_ns = 0u64
+        s.dns_transient_host = ""
         return
     }
-    if s.dns_cache.contains(host) || host == s.dns_inflight_host {
+    if !s.dns_transient_host.is_empty() && s.dns_transient_host != host {
+        s.dns_transient_host = ""
+    }
+    if !should_schedule_dns_probe(s, host) {
         s.dns_pending_host = ""
         s.dns_pending_ns = 0u64
         return
@@ -413,6 +457,7 @@ priv fn trim_idle_state(mut s: AppState) {
     s.dns_pending_host = ""
     s.dns_pending_ns = 0u64
     s.dns_inflight_host = ""
+    s.dns_transient_host = ""
     s.emoji_font = .None
     s.emoji_font_tried = false
 }
@@ -951,7 +996,7 @@ priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: 
         }
         s.should_exec = .Some(e.clone())
         s.exec_query = s.query.clone()
-        s.exec_scope = s.scope
+        s.exec_scope = resolve_exec_scope(s.scope, s.query)
         s.exec_shift = shift
         s.exec_ctrl = ctrl
         s.hint_mode = false
@@ -1659,6 +1704,7 @@ priv fn show_daemon_panel(
     state.dns_pending_host = ""
     state.dns_pending_ns = 0u64
     state.dns_inflight_host = ""
+    state.dns_transient_host = ""
     state.hide_requested = false
     // Reveal the floating bar immediately (<1ms) before live IPC refreshes.
     state.visible = true
@@ -1667,7 +1713,7 @@ priv fn show_daemon_panel(
     focus_search_and_present(mut sh, mut scene, mut state)
     refresh_live_state(mut state, mut sh)
     recompute(mut state)
-    state.hint_mode = init_hints && state.results.len() > 0u64
+    finalize_panel_reveal(mut state, mut scene, init_hints)
     sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
     step_and_present(mut sh, mut scene, state)
 }
@@ -1696,6 +1742,7 @@ priv fn switch_visible_scope(
     state.dns_pending_host = ""
     state.dns_pending_ns = 0u64
     state.dns_inflight_host = ""
+    state.dns_transient_host = ""
     state.peek_open = hints && (scope is .Unified)
     recompute(mut state)
     state.hint_mode = hints && state.results.len() > 0u64
@@ -2222,5 +2269,98 @@ test "apply_async_dns_update preserves selected row, ignores stale hosts, and sk
         let changed_hit = apply_async_dns_update(mut st, "main.rs", .Found)
         assert changed_hit && st.selected == 1u64
         assert st.results.len() >= 3u64 && (st.results[2].kind is .Web) && st.results[2].value == "https://main.rs"
+    }
+}
+
+test "dns transient failure suppresses tight retries for unchanged host until query changes or trim_idle_state" {
+    let st = AppState {
+        pal: Palette {}
+        idx: Index { home: "/home/waltz" }
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        scope: .Unified
+        query: "comix.st"
+        visible: true
+    }
+    provide { std.sys.Host } {
+        assert should_schedule_dns_probe(st, "comix.st")
+        let _ = apply_async_dns_update(mut st, "comix.st", .Transient)
+        assert !st.dns_cache.contains("comix.st")
+        assert !should_schedule_dns_probe(st, "comix.st")
+        assert should_schedule_dns_probe(st, "madokami.al")
+        trim_idle_state(mut st)
+        assert should_schedule_dns_probe(st, "comix.st")
+    }
+}
+
+test "resolve_exec_scope resolves inline @ prefix so Windows query_picks are suppressed" {
+    let ca: Map<str, u64> = Map.new()
+    ca.insert("helium", 0u64)
+    let app = make_entry(.App, "Helium", "Browser", "helium", "helium.desktop", "Helium", false, 0u64, false)
+    let win = make_entry(.Window, "GitHub", "helium · ws 1", "aaa", "helium", "GitHub helium", false, 0u64, false)
+    let idx = Index { apps: [app], class_apps: ca }
+
+    let eff_at = resolve_exec_scope(.Unified, "@gh")
+    assert eff_at is .Windows
+    let (t_at, qp_at) = resolve_exec_frecency_target(win, eff_at, false, idx)
+    assert t_at is .None && !qp_at
+    let (t_at_shift, qp_at_shift) = resolve_exec_frecency_target(win, eff_at, true, idx)
+    assert t_at_shift is .Some(_) && !qp_at_shift
+
+    let eff_uni = resolve_exec_scope(.Unified, "hel")
+    assert eff_uni is .Unified
+    let (t_uni, qp_uni) = resolve_exec_frecency_target(win, eff_uni, false, idx)
+    assert t_uni is .Some(_) && qp_uni
+}
+
+test "finalize_panel_reveal invalidates scene so populated results and hints render after empty first step" {
+    let w0 = make_entry(.Window, "Alacritty", "Alacritty · ws 1", "aaa", "Alacritty", "Alacritty", false, 0u64, false)
+    let st = AppState {
+        pal: Palette {}
+        idx: Index { home: "/home/waltz", windows: [w0] }
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        scope: .Windows
+        visible: true
+    }
+    let scene: ui.Scene<Msg> = ui.Scene.new(PANEL_W, PANEL_H)
+    let fake = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    // First step renders empty panel (before live refresh) and settles scene to Idle.
+    let _ = scene.step_outline_with(st, mut fake, text, draw_launcher)
+    let idle_check = scene.step_outline_with(st, mut fake, text, draw_launcher)
+    assert idle_check is ui.engine.FrameKind.Idle
+
+    provide { std.sys.Host } {
+        recompute(mut st)
+        finalize_panel_reveal(mut st, mut scene, true)
+        assert st.hint_mode
+        let next_kind = scene.step_outline_with(st, mut fake, text, draw_launcher)
+        assert !(next_kind is ui.engine.FrameKind.Idle)
+    }
+}
+
+test "apply_async_dns_update preserves selected entry identity when DNS inserts at slot 7 under cursor" {
+    let f_arena = std.bytes.Bytes.new()
+    let f_recs: Vec<FileRec> = []
+    for i in 0..10u64 {
+        f_recs.push(make_file_rec(mut f_arena, "Projects/p${i}/main.rs", false, 2u64, false))
+    }
+    let st = AppState {
+        pal: Palette {}
+        idx: Index { home: "/home/waltz", file_arena: move f_arena, files: move f_recs }
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        scope: .Unified
+        query: "main.rs"
+        visible: true
+    }
+    provide { std.sys.Host } {
+        recompute(mut st)
+        assert st.results.len() >= 10u64
+        st.selected = 7u64
+        let chosen_before = st.results[7].value.clone()
+
+        let changed = apply_async_dns_update(mut st, "main.rs", .Found)
+        assert changed
+        assert (st.results[7].kind is .Web) && st.results[7].value == "https://main.rs"
+        assert st.selected == 8u64 && st.results[st.selected].value == chosen_before
     }
 }

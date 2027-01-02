@@ -352,6 +352,23 @@ pub fn parse_desktop_file_full(raw: str, file_id: str) -> (Option<Entry>, str) {
     (.Some(move entry), wm_class)
 }
 
+pub struct AppClassMeta {
+    pub wm_class: str
+    pub file_id: str
+}
+
+priv const GENERIC_EXEC_WRAPPERS: [str; 12] = [
+    "env", "sh", "bash", "zsh", "fish", "flatpak",
+    "python", "python3", "xdg-open", "dbus-launch", "nix", "nix-shell",
+]
+
+priv fn is_generic_exec_wrapper(bin_low: str) -> bool {
+    for w in GENERIC_EXEC_WRAPPERS {
+        if bin_low == w { return true }
+    }
+    false
+}
+
 priv fn insert_app_idx_if_absent(mut m: Map<str, u64>, key: str, idx: u64) {
     if !key.is_empty() && !m.contains(key) {
         m.insert(key.clone(), idx)
@@ -367,6 +384,40 @@ priv fn last_dot_tail(s: str) -> str {
         }
     }
     ""
+}
+
+pub fn build_class_apps_map(apps: [Entry], meta: [AppClassMeta]) -> Map<str, u64> {
+    let n = if apps.len() < meta.len() { apps.len() } else { meta.len() }
+    let class_apps: Map<str, u64> = Map.new()
+    // Priority pass 1: explicit StartupWMClass
+    for i in 0..n {
+        let wm_low = std.text.ascii_lower_str(meta[i].wm_class.trim())
+        insert_app_idx_if_absent(mut class_apps, wm_low, i)
+    }
+    // Priority pass 2: full .desktop file stem (e.g. net.imput.helium)
+    for i in 0..n {
+        let id_stem = std.text.ascii_lower_str(stem_of(meta[i].file_id))
+        insert_app_idx_if_absent(mut class_apps, id_stem, i)
+    }
+    // Priority pass 3: reverse-DNS tail of .desktop stem (e.g. helium)
+    for i in 0..n {
+        let id_stem = std.text.ascii_lower_str(stem_of(meta[i].file_id))
+        let id_tail = last_dot_tail(id_stem)
+        insert_app_idx_if_absent(mut class_apps, id_tail, i)
+    }
+    // Priority pass 4: display Name
+    for i in 0..n {
+        insert_app_idx_if_absent(mut class_apps, apps[i].title_low, i)
+    }
+    // Priority pass 5: Exec binary basename (excluding generic wrappers like env/sh/flatpak)
+    for i in 0..n {
+        let exec_bin = basename_of(apps[i].value.split(" ")[0])
+        let elow = std.text.ascii_lower_str(exec_bin)
+        if !is_generic_exec_wrapper(elow) {
+            insert_app_idx_if_absent(mut class_apps, elow, i)
+        }
+    }
+    class_apps
 }
 
 pub fn match_window_app_index(win: Entry, class_apps: Map<str, u64>) -> Option<u64> {
@@ -408,8 +459,8 @@ pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>, Map<str, u
     let seen_dirs: Set<str> = Set.new()
     let seen_ids: Set<str> = Set.new()
     let out: Vec<Entry> = []
+    let metas: Vec<AppClassMeta> = []
     let class_icons: Map<str, str> = Map.new()
-    let class_apps: Map<str, u64> = Map.new()
 
     for dir in dirs {
         if seen_dirs.contains(dir) { continue }
@@ -426,19 +477,12 @@ pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>, Map<str, u
             let (opt, wm_class) = parse_desktop_file_full(txt, de.name)
             if opt is .Some(entry) {
                 seen_ids.insert(de.name.clone())
-                let app_ix = out.len()
                 let wm_low = std.text.ascii_lower_str(wm_class.trim())
                 let id_stem = std.text.ascii_lower_str(stem_of(de.name))
                 let id_tail = last_dot_tail(id_stem)
                 let tlow = std.text.ascii_lower_str(entry.title)
                 let exec_bin = basename_of(entry.value.split(" ")[0])
                 let elow = std.text.ascii_lower_str(exec_bin)
-
-                insert_app_idx_if_absent(mut class_apps, wm_low.clone(), app_ix)
-                insert_app_idx_if_absent(mut class_apps, id_stem.clone(), app_ix)
-                insert_app_idx_if_absent(mut class_apps, id_tail.clone(), app_ix)
-                insert_app_idx_if_absent(mut class_apps, tlow.clone(), app_ix)
-                insert_app_idx_if_absent(mut class_apps, elow.clone(), app_ix)
 
                 if !entry.icon.is_empty() {
                     if !wm_low.is_empty() {
@@ -453,14 +497,16 @@ pub fn scan_apps_with_icons(home: str) -> (Vec<Entry>, Map<str, str>, Map<str, u
                     if !tlow.is_empty() {
                         class_icons.insert(tlow, entry.icon.clone())
                     }
-                    if !elow.is_empty() {
+                    if !elow.is_empty() && !is_generic_exec_wrapper(elow) {
                         class_icons.insert(elow, entry.icon.clone())
                     }
                 }
+                metas.push(AppClassMeta { wm_class, file_id: de.name.clone() })
                 out.push(move entry)
             }
         }
     }
+    let class_apps = build_class_apps_map(out.view_of(), metas.view_of())
     (out, class_icons, class_apps)
 }
 
@@ -1252,6 +1298,22 @@ test "match_window_app_index resolves exact class, dotted tail, title fallback, 
     assert match_window_app_index(w1, ca) is .Some(0u64)
     assert match_window_app_index(w2, ca) is .Some(1u64)
     assert match_window_app_index(w3, ca) is .None
+}
+
+test "build_class_apps_map prioritizes StartupWMClass and desktop stem across apps and ignores generic wrappers" {
+    let a0 = make_entry(.App, "helium", "Helper", "env FOO=1 custom", "helper.desktop", "helium Helper", false, 0u64, false)
+    let a1 = make_entry(.App, "Helium Browser", "Web", "helium", "net.imput.helium.desktop", "Helium Browser", false, 0u64, false)
+    let a2 = make_entry(.App, "Shell Script", "Tool", "sh -c echo", "script.desktop", "Shell Script", false, 0u64, false)
+    let apps: Vec<Entry> = [a0, a1, a2]
+    let meta: Vec<AppClassMeta> = [
+        AppClassMeta { wm_class: "", file_id: "helper.desktop" },
+        AppClassMeta { wm_class: "helium", file_id: "net.imput.helium.desktop" },
+        AppClassMeta { wm_class: "", file_id: "script.desktop" },
+    ]
+    let ca = build_class_apps_map(apps.view_of(), meta.view_of())
+    assert (ca.get("helium") catch { NotFound {} => 99u64 }) == 1u64
+    assert !ca.contains("env")
+    assert !ca.contains("sh")
 }
 
 test "parse_lumin_clipboard_json parses text, link, and image entries" {
