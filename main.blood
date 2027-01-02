@@ -95,6 +95,11 @@ pub struct AppState {
     pub last_file_scope: QueryMode = .Unified
     pub last_file_query: str = ""
     pub last_file_root: str = ""
+    pub dns_cache: Map<str, bool> = Map.new()
+    pub dns_pending_host: str = ""
+    pub dns_pending_ns: u64 = 0u64
+    pub dns_inflight_host: str = ""
+    pub shell_history_loaded: bool = false
     pub daemon_mode: bool = false
     pub visible: bool = true
     pub hide_requested: bool = false
@@ -172,29 +177,137 @@ priv fn record_last_file_session(mut s: AppState) {
     }
 }
 
-priv fn recompute(mut s: AppState) needs { std.sys.Fs } {
+pub fn shell_accept_query(scope: QueryMode, completed_cmd: str) -> str {
+    if scope is .Unified {
+        "> ${completed_cmd}"
+    } else {
+        completed_cmd.clone()
+    }
+}
+
+priv fn active_dns_confirmed_host(s: AppState, eff_mode: QueryMode, term: str) -> str {
+    if !(eff_mode is .Unified || eff_mode is .Bookmarks) { return "" }
+    let .Some(h) = extract_bare_domain_candidate(term) else { return "" }
+    let ok = s.dns_cache.get(h) catch { NotFound {} => return "" }
+    if ok { h } else { "" }
+}
+
+priv fn recompute(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     let (eff_mode, term) = resolve_mode(s.scope, s.query)
+    let dns_host = active_dns_confirmed_host(s, eff_mode, term)
     if eff_mode is .PathBrowse {
         let sp = split_path_query(term, s.idx.home)
         if s.path_dir_cached != sp.dir {
             s.path_entries = list_directory(sp.dir, s.idx.home)
             s.path_dir_cached = sp.dir
         }
-        s.results = rank_scoped_with_root(mut s.matcher, s.idx, .PathBrowse, "", term, s.path_entries.view_of(), s.now_sec, 40u64)
+        s.results = rank_scoped_full(mut s.matcher, s.idx, .PathBrowse, "", term, s.path_entries.view_of(), "", s.now_sec, 40u64)
     } else if (eff_mode is .Files) && !s.file_root.is_empty() && s.file_root != s.idx.home {
         if s.path_dir_cached != s.file_root {
             s.path_entries = list_directory(s.file_root, s.idx.home)
             s.path_dir_cached = s.file_root.clone()
         }
-        s.results = rank_scoped_with_root(mut s.matcher, s.idx, .Files, s.file_root, s.query, s.path_entries.view_of(), s.now_sec, 40u64)
+        s.results = rank_scoped_full(mut s.matcher, s.idx, .Files, s.file_root, s.query, s.path_entries.view_of(), "", s.now_sec, 40u64)
+    } else if eff_mode is .Shell {
+        if !s.shell_history_loaded {
+            s.idx.shell_history = scan_shell_history(s.idx.home)
+            s.shell_history_loaded = true
+        }
+        if split_shell_path_arg(term, s.idx.home) is .Some(pa) {
+            if s.path_dir_cached != pa.dir {
+                s.path_entries = list_directory(pa.dir, s.idx.home)
+                s.path_dir_cached = pa.dir
+            }
+            s.results = rank_scoped_full(mut s.matcher, s.idx, s.scope, "", s.query, s.path_entries.view_of(), "", s.now_sec, 40u64)
+        } else {
+            s.results = rank_scoped_full(mut s.matcher, s.idx, s.scope, "", s.query, [], "", s.now_sec, 40u64)
+        }
     } else {
-        s.results = rank_scoped_with_root(mut s.matcher, s.idx, s.scope, "", s.query, [], s.now_sec, 40u64)
+        s.results = rank_scoped_full(mut s.matcher, s.idx, s.scope, "", s.query, [], dns_host, s.now_sec, 40u64)
     }
     s.selected = 0u64
     s.scroll_off = 0u64
     if (eff_mode is .Windows) && term.is_empty() && s.results.len() > 0u64 {
         s.selected = select_initial_window_row(s.results.view_of(), s.orig_hypr.win_addr)
         clamp_scroll(mut s)
+    }
+}
+
+pub fn apply_async_dns_update(mut s: AppState, host: str, outcome: DnsOutcome) -> bool needs { std.sys.Fs, std.sys.Env } {
+    match outcome {
+        .Found => dns_cache_put(mut s.dns_cache, host, true)
+        .NotFound => dns_cache_put(mut s.dns_cache, host, false)
+        .Transient => return false
+    }
+    if !s.visible || !(outcome is .Found) { return false }
+    let (eff_mode, term) = resolve_mode(s.scope, s.query)
+    if !(eff_mode is .Unified || eff_mode is .Bookmarks) { return false }
+    let .Some(cur_host) = extract_bare_domain_candidate(term) else { return false }
+    if cur_host != host { return false }
+    let prev_sel = s.selected
+    let prev_scroll = s.scroll_off
+    recompute(mut s)
+    if s.results.len() > 0u64 {
+        s.selected = if prev_sel < s.results.len() { prev_sel } else { s.results.len() - 1u64 }
+        s.scroll_off = prev_scroll
+        clamp_scroll(mut s)
+    }
+    true
+}
+
+priv fn sync_dns_probe(
+    mut s: AppState,
+    dns_req_ch: std.sync.Channel<DnsReq>,
+    dns_res_ch: std.sync.Channel<DnsRes>,
+    dns_gen: std.sync.Atomic<u64>,
+    mut scene: ui.Scene<Msg>,
+) needs { std.sys.Fs, std.sys.Env } {
+    let updated = false
+    loop {
+        match dns_res_ch.try_recv() {
+            .Ok(res) => {
+                if s.dns_inflight_host == res.host {
+                    s.dns_inflight_host = ""
+                }
+                if apply_async_dns_update(mut s, res.host, res.outcome) {
+                    updated = true
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    if updated {
+        scene.invalidate()
+    }
+    if !s.visible || s.hide_requested || s.quit_requested { return }
+    let (eff_mode, term) = resolve_mode(s.scope, s.query)
+    if !(eff_mode is .Unified || eff_mode is .Bookmarks) {
+        s.dns_pending_host = ""
+        s.dns_pending_ns = 0u64
+        return
+    }
+    let .Some(host) = extract_bare_domain_candidate(term) else {
+        s.dns_pending_host = ""
+        s.dns_pending_ns = 0u64
+        return
+    }
+    if s.dns_cache.contains(host) || host == s.dns_inflight_host {
+        s.dns_pending_host = ""
+        s.dns_pending_ns = 0u64
+        return
+    }
+    let now = std.perf.now_ns()
+    if s.dns_pending_host != host {
+        s.dns_pending_host = host
+        s.dns_pending_ns = now
+        return
+    }
+    if now >= s.dns_pending_ns && (now - s.dns_pending_ns) >= DNS_DEBOUNCE_NS {
+        let gen = dns_gen.fetch_add(1u64, .AcqRel) + 1u64
+        s.dns_inflight_host = host.clone()
+        s.dns_pending_host = ""
+        s.dns_pending_ns = 0u64
+        let _ = dns_req_ch.try_send(DnsReq { gen, host })
     }
 }
 
@@ -295,6 +408,11 @@ priv fn trim_idle_state(mut s: AppState) {
     s.idx.tabs = []
     s.idx.clipboard = []
     s.idx.processes = []
+    s.idx.shell_history = []
+    s.shell_history_loaded = false
+    s.dns_pending_host = ""
+    s.dns_pending_ns = 0u64
+    s.dns_inflight_host = ""
     s.emoji_font = .None
     s.emoji_font_tried = false
 }
@@ -627,6 +745,9 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
 
         // Power Actions
         v.key(ui.KeyIn.Char { ch: 108u32 }, ctrl, Msg.DrillIn)        // Ctrl+l
+        if panel_open && (eff_mode is .Shell) && (s.query.is_empty() || s.selected > 0u64) {
+            v.key(ui.KeyIn.Right, ui.Mods {}, Msg.DrillIn)
+        }
         v.key(ui.KeyIn.Char { ch: 104u32 }, ctrl, Msg.StepUp)         // Ctrl+h
         v.key(ui.KeyIn.Char { ch: 117u32 }, ctrl, Msg.ClearQuery)     // Ctrl+u
         v.key(ui.KeyIn.Char { ch: 120u32 }, ctrl, Msg.CloseSelected)  // Ctrl+x (close win/tab/kill proc)
@@ -748,7 +869,7 @@ priv fn dismiss_or_quit(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-priv fn focus_broot_dir(mut s: AppState, mut cmds: ui.Cmds<Msg>, dir: str) needs { std.sys.Fs } {
+priv fn focus_broot_dir(mut s: AppState, mut cmds: ui.Cmds<Msg>, dir: str) needs { std.sys.Fs, std.sys.Env } {
     s.scope = .Files
     s.file_root = if dir.is_empty() || dir == s.idx.home { "" } else { dir.clone() }
     s.query = ""
@@ -768,7 +889,7 @@ priv fn step_up_broot_dir(mut s: AppState) {
     s.file_root = if up == s.idx.home || up.is_empty() { "" } else { up }
 }
 
-priv fn kill_and_remove_process(mut s: AppState, pid: str, force: bool) needs { std.sys.Fs, std.sys.Process } {
+priv fn kill_and_remove_process(mut s: AppState, pid: str, force: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     kill_process(pid, force)
     let prev_sel = s.selected
     let keep: Vec<Entry> = []
@@ -981,7 +1102,14 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.last_j_ns = 0u64
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
-                if e.kind is .Dir {
+                let (eff_mode, _) = resolve_mode(s.scope, s.query)
+                if eff_mode is .Shell && (e.kind is .Shell) {
+                    s.query = shell_accept_query(s.scope, e.value)
+                    s.status_msg = ""
+                    s.hint_mode = false
+                    recompute(mut s)
+                    cmds.focus(search_field_id())
+                } else if e.kind is .Dir {
                     let dir = e.value.clone()
                     focus_broot_dir(mut s, mut cmds, dir)
                 } else if e.kind is .File {
@@ -1169,6 +1297,9 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             s.idx.actions = build_shell_actions(s.idx.home)
             s.idx.clipboard = scan_clipboard(s.idx.home)
             s.idx.processes = scan_processes()
+            s.idx.path_bins = scan_path_bins()
+            s.idx.shell_history = []
+            s.shell_history_loaded = false
             s.idx.user_bangs = scan_user_bangs(s.idx.home)
             s.idx.pins = load_pins(s.idx.home)
             s.path_dir_cached = ""
@@ -1316,7 +1447,7 @@ priv fn execute_chosen(mut state: AppState, chosen: Entry, raw_query: str, exec_
 
 // ── Standalone One-Shot Mode (`hemorrhagic`) ─────────────────────────────────
 
-priv fn run_standalone(init_scope: QueryMode, init_hints: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
+priv fn run_standalone(init_scope: QueryMode, init_hints: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
     let home = std.sys.Env.var("HOME") ?? ""
     let pal = load_palette(home)
     let idx = build_index()
@@ -1367,10 +1498,16 @@ priv fn run_standalone(init_scope: QueryMode, init_hints: bool) -> u8 needs { st
     let req_ch = std.sync.Channel.unbounded<PreviewReq>()
     let res_ch = std.sync.Channel.unbounded<PreviewRes>()
     let latest_gen = std.sync.Atomic.new(0u64)
+    let dns_req_ch = std.sync.Channel.unbounded<DnsReq>()
+    let dns_res_ch = std.sync.Channel.unbounded<DnsRes>()
+    let dns_gen = std.sync.Atomic.new(0u64)
 
     scope {
         let bg = fork {
             preview_worker_loop(req_ch, res_ch, latest_gen, mpd_port, mpd_pass)
+        }
+        let dns_bg = fork {
+            dns_worker_loop(dns_req_ch, dns_res_ch, dns_gen)
         }
         loop {
             if state.quit_requested || scene.quit || !sh.is_open() { break }
@@ -1387,6 +1524,7 @@ priv fn run_standalone(init_scope: QueryMode, init_hints: bool) -> u8 needs { st
                 }
             }
             if !alive || state.quit_requested || scene.quit { break }
+            sync_dns_probe(mut state, dns_req_ch, dns_res_ch, dns_gen, mut scene)
             sync_live_preview(mut state)
             sync_visible_icons(mut state, mut sh, mut scene)
             sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
@@ -1406,11 +1544,16 @@ priv fn run_standalone(init_scope: QueryMode, init_hints: bool) -> u8 needs { st
             revert_live_preview(mut state)
         }
         let _ = latest_gen.fetch_add(1u64, .AcqRel)
+        let _ = dns_gen.fetch_add(1u64, .AcqRel)
         std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(dns_req_ch)
         let _ = std.tasks.Task.join_ok(move bg)
+        let _ = std.tasks.Task.join_ok(move dns_bg)
     }
     std.sync.Channel.release(move req_ch)
     std.sync.Channel.release(move res_ch)
+    std.sync.Channel.release(move dns_req_ch)
+    std.sync.Channel.release(move dns_res_ch)
     0u8
 }
 
@@ -1449,6 +1592,7 @@ priv fn refresh_static_index(mut state: AppState) needs { std.sys.Fs, std.sys.En
     state.idx.bookmarks = scan_bookmarks(state.idx.home)
     state.idx.music = scan_music()
     state.idx.actions = build_shell_actions(state.idx.home)
+    state.idx.path_bins = scan_path_bins()
     state.idx.user_bangs = scan_user_bangs(state.idx.home)
     state.idx.pins = load_pins(state.idx.home)
     state.last_full_scan_ns = std.perf.now_ns()
@@ -1474,6 +1618,7 @@ priv fn refresh_one_static_source(mut state: AppState) needs { std.sys.Fs, std.s
         3u8 => state.idx.music = scan_music()
         _ => {
             state.idx.actions = build_shell_actions(state.idx.home)
+            state.idx.path_bins = scan_path_bins()
             state.idx.user_bangs = scan_user_bangs(state.idx.home)
             state.idx.pins = load_pins(state.idx.home)
             state.last_full_scan_ns = std.perf.now_ns()
@@ -1511,6 +1656,9 @@ priv fn show_daemon_panel(
     state.exec_scope = init_scope
     state.exec_shift = false
     state.exec_ctrl = false
+    state.dns_pending_host = ""
+    state.dns_pending_ns = 0u64
+    state.dns_inflight_host = ""
     state.hide_requested = false
     // Reveal the floating bar immediately (<1ms) before live IPC refreshes.
     state.visible = true
@@ -1545,6 +1693,9 @@ priv fn switch_visible_scope(
     state.path_dir_cached = ""
     state.last_j_ns = 0u64
     state.status_msg = ""
+    state.dns_pending_host = ""
+    state.dns_pending_ns = 0u64
+    state.dns_inflight_host = ""
     state.peek_open = hints && (scope is .Unified)
     recompute(mut state)
     state.hint_mode = hints && state.results.len() > 0u64
@@ -1554,12 +1705,13 @@ priv fn switch_visible_scope(
     step_and_present(mut sh, mut scene, state)
 }
 
-priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, latest_gen: std.sync.Atomic<u64>, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
+priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, latest_gen: std.sync.Atomic<u64>, dns_gen: std.sync.Atomic<u64>, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
     record_last_file_session(mut state)
     state.hide_requested = false
     state.hint_mode = false
     state.last_j_ns = 0u64
     let _ = latest_gen.fetch_add(1u64, .AcqRel)
+    let _ = dns_gen.fetch_add(1u64, .AcqRel)
     // Close the side popout's secondary Vulkan surface while idle to keep resident RAM lean.
     close_popout(mut pop)
     if state.visible {
@@ -1589,7 +1741,7 @@ priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, latest_gen: s
     trim_idle_state(mut state)
 }
 
-priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
+priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
     let sock_path = ipc_socket_path()
     let .Some(listener) = bind_ipc_listener(sock_path) else {
         let _ = std.sys.Stdio.eprintln("hemorrhagic: daemon already running on ${sock_path}")
@@ -1643,10 +1795,16 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
     let req_ch = std.sync.Channel.unbounded<PreviewReq>()
     let res_ch = std.sync.Channel.unbounded<PreviewRes>()
     let latest_gen = std.sync.Atomic.new(0u64)
+    let dns_req_ch = std.sync.Channel.unbounded<DnsReq>()
+    let dns_res_ch = std.sync.Channel.unbounded<DnsRes>()
+    let dns_gen = std.sync.Atomic.new(0u64)
 
     scope {
         let bg = fork {
             preview_worker_loop(req_ch, res_ch, latest_gen, mpd_port, mpd_pass)
+        }
+        let dns_bg = fork {
+            dns_worker_loop(dns_req_ch, dns_res_ch, dns_gen)
         }
         loop {
             if state.quit_requested || !sh.is_open() { break }
@@ -1715,11 +1873,12 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
             if state.quit_requested { break }
 
             if state.hide_requested {
-                hide_daemon_panel(mut sh, mut pop, latest_gen, mut state)
+                hide_daemon_panel(mut sh, mut pop, latest_gen, dns_gen, mut state)
                 continue
             }
 
             if state.visible {
+                sync_dns_probe(mut state, dns_req_ch, dns_res_ch, dns_gen, mut scene)
                 sync_live_preview(mut state)
                 sync_visible_icons(mut state, mut sh, mut scene)
                 sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
@@ -1738,11 +1897,16 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
         release_icon_cache(mut state, mut sh)
         close_popout(mut pop)
         let _ = latest_gen.fetch_add(1u64, .AcqRel)
+        let _ = dns_gen.fetch_add(1u64, .AcqRel)
         std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(dns_req_ch)
         let _ = std.tasks.Task.join_ok(move bg)
+        let _ = std.tasks.Task.join_ok(move dns_bg)
     }
     std.sync.Channel.release(move req_ch)
     std.sync.Channel.release(move res_ch)
+    std.sync.Channel.release(move dns_req_ch)
+    std.sync.Channel.release(move dns_res_ch)
 
     if fd_wake_opt is .Some(fw) {
         let mut_fw = fw
@@ -1917,12 +2081,16 @@ test "trim_idle_state clears transient live data while preserving static index, 
         clipboard: [clip]
         processes: [proc_e]
         emojis: [app.clone()]
+        path_bins: ["git", "nvim"]
+        shell_history: ["git status"]
         pins: [PinItem { kind: "app", title: "Alacritty", subtitle: "Terminal", value: "alacritty", extra: "alacritty.desktop" }]
         cdp_port: 9333u64
         cdp_available: true
     }
     let failed: Set<str> = Set.new()
     failed.insert("missing-icon")
+    let dns_c: Map<str, bool> = Map.new()
+    dns_c.insert("comix.st", true)
     let st = AppState {
         pal: Palette {}
         idx
@@ -1934,6 +2102,13 @@ test "trim_idle_state clears transient live data while preserving static index, 
         path_entries: [app]
         icon_failed: failed
         emoji_font_tried: true
+        last_file_scope: .Files
+        last_file_query: "main"
+        last_file_root: "/home/test/Projects"
+        dns_cache: dns_c
+        dns_pending_host: "pending.st"
+        dns_inflight_host: "inflight.st"
+        shell_history_loaded: true
         daemon_mode: true
         visible: false
     }
@@ -1948,15 +2123,20 @@ test "trim_idle_state clears transient live data while preserving static index, 
     assert st.idx.tabs.len() == 0u64
     assert st.idx.clipboard.len() == 0u64
     assert st.idx.processes.len() == 0u64
+    assert st.idx.shell_history.len() == 0u64 && !st.shell_history_loaded
+    assert st.dns_pending_host.is_empty() && st.dns_inflight_host.is_empty()
     assert st.emoji_font is .None && !st.emoji_font_tried
 
     assert st.icon_failed.contains("missing-icon")
+    assert st.dns_cache.contains("comix.st")
+    assert (st.last_file_scope is .Files) && st.last_file_query == "main" && st.last_file_root == "/home/test/Projects"
     assert st.idx.home == "/home/test"
     assert st.idx.cdp_port == 9333u64 && st.idx.cdp_available
     assert st.idx.apps.len() == 1u64 && st.idx.class_icons.contains("alacritty")
     assert st.idx.files.len() == 1u64 && st.idx.file_arena.len() > 0u64
     assert st.idx.bookmarks.len() == 1u64 && st.idx.music.len() == 1u64
     assert st.idx.actions.len() == 1u64 && st.idx.emojis.len() == 1u64
+    assert st.idx.path_bins.len() == 2u64
     assert st.idx.pins.len() == 1u64
 }
 
@@ -2003,4 +2183,44 @@ test "capture_last_file_session records non-empty Files/PathBrowse and skips emp
     assert capture_last_file_session(.Unified, "", "f flake.nix") is .Some((.Files, "", "flake.nix"))
     assert capture_last_file_session(.Unified, "", "~/Projects/a") is .Some((.Files, "", "Projects/a"))
     assert capture_last_file_session(.Unified, "", "/etc/nix") is .Some((.PathBrowse, "", "/etc/nix"))
+}
+
+test "shell_accept_query preserves inline > prefix in Unified and omits it in Shell scope" {
+    assert shell_accept_query(.Unified, "nixos-rebuild switch") == "> nixos-rebuild switch"
+    assert shell_accept_query(.Shell, "nixos-rebuild switch") == "nixos-rebuild switch"
+    assert shell_accept_query(.Unified, "mpv ~/Videos/") == "> mpv ~/Videos/"
+}
+
+test "apply_async_dns_update preserves selected row, ignores stale hosts, and skips caching Transient" {
+    let f_arena = std.bytes.Bytes.new()
+    let f_recs: Vec<FileRec> = [
+        make_file_rec(mut f_arena, "Projects/a/main.rs", false, 2u64, false),
+        make_file_rec(mut f_arena, "Projects/b/main.rs", false, 2u64, false),
+    ]
+    let st = AppState {
+        pal: Palette {}
+        idx: Index { home: "/home/waltz", file_arena: move f_arena, files: move f_recs }
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        scope: .Unified
+        query: "main.rs"
+        visible: true
+    }
+    provide { std.sys.Host } {
+        recompute(mut st)
+        assert st.results.len() >= 2u64
+        st.selected = 1u64
+
+        // Transient failure is NOT cached and does not change results
+        let changed_tr = apply_async_dns_update(mut st, "main.rs", .Transient)
+        assert !changed_tr && !st.dns_cache.contains("main.rs")
+
+        // Stale host caches result without disturbing active query
+        let changed_stale = apply_async_dns_update(mut st, "other.st", .Found)
+        assert !changed_stale && st.dns_cache.contains("other.st") && st.selected == 1u64
+
+        // Active host Found inserts https://main.rs while preserving st.selected == 1
+        let changed_hit = apply_async_dns_update(mut st, "main.rs", .Found)
+        assert changed_hit && st.selected == 1u64
+        assert st.results.len() >= 3u64 && (st.results[2].kind is .Web) && st.results[2].value == "https://main.rs"
+    }
 }
