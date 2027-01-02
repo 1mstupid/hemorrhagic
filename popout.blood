@@ -1,49 +1,19 @@
 namespace hemorrhagic
 
-// Dedicated `wlr-layer-shell` non-focusing side popout window for:
-//   - Crisp aspect-ratio-preserved image previews (clipboard images + image files)
-//   - Wrapped multi-line previews for long clipboard text entries & text blobs
+// Headless preview controller & async thumbnail worker for Hemorrhagic's side popout:
+//   - Crisp aspect-ratio-preserved image previews (cached as `HTM1` `.thmb` files on disk)
+//   - Wrapped multi-line previews for long clipboard text entries, text files, dirs & archives
 
 pub const POPOUT_W: f32 = 468.0
 pub const POPOUT_H: f32 = 458.0
 priv const POPOUT_IMG_MAX_W: u64 = 396u64
 priv const POPOUT_IMG_MAX_H: u64 = 360u64
-priv const POPOUT_TEXT_W: f32 = 388.0
 priv const POPOUT_TEXT_COLS: u64 = 48u64
 priv const POPOUT_TEXT_MAX_LINES: u64 = 17u64
 priv const POPOUT_TEXT_MIN_CHARS: u64 = 46u64
 priv const POPOUT_DEBOUNCE_NS: u64 = 35000000u64 // 35ms debounce before dispatching uncached heavy previews off-thread
 priv const POPOUT_GAP: f32 = 12.0
 priv const POPOUT_PAD_X: f32 = 26.0
-
-@derive(Eq)
-pub enum PopMsg {
-    Noop
-}
-
-pub struct PopoutViewState {
-    pub pal: Palette
-    pub is_text: bool = false
-    pub img: ui.ImageId = ui.ImageId.none()
-    pub disp_w: f32 = 0.0
-    pub disp_h: f32 = 0.0
-    pub text_lines: Vec<str> = []
-    pub title: str = ""
-    pub dims: str = ""
-}
-
-pub struct ImagePopout {
-    pub win: Option<ui.Window> = .None
-    pub scene: ui.Scene<PopMsg>
-    pub view: PopoutViewState
-    pub key: str = ""
-    pub pending_key: str = ""
-    pub pending_ns: u64 = 0u64
-    pub inflight_key: str = ""
-    pub visible: bool = false
-    pub disp_w_cached: f32 = 0.0
-    pub disp_h_cached: f32 = 0.0
-}
 
 @derive(Eq, Copy)
 pub enum PreviewJobKind {
@@ -73,7 +43,6 @@ pub struct PreviewRes {
     pub want_key: str
     pub title: str
     pub dims: str
-    pub img: Option<DecodedPreview> = .None
     pub cache_path: str = ""
     pub img_w: u64 = 0u64
     pub img_h: u64 = 0u64
@@ -99,7 +68,6 @@ priv fn make_cached_image_res(req: PreviewReq, dims: str, move dec: DecodedPrevi
         want_key: req.want_key.clone()
         title: req.title.clone()
         dims: dims.clone()
-        img: .Some(move dec)
         cache_path
         img_w
         img_h
@@ -191,129 +159,6 @@ pub fn preview_worker_loop(
             let _ = res_ch.try_send(move res)
         }
     }
-}
-
-pub fn make_image_popout(pal: Palette) -> ImagePopout {
-    ImagePopout {
-        win: .None
-        scene: ui.Scene.new(POPOUT_W, POPOUT_H)
-        view: PopoutViewState { pal }
-    }
-}
-
-priv fn register_popout_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
-    let _ = sh.font(FACE_REG, FONT_FAMILY, 0u8)
-    let _ = sh.font(FACE_MED, FONT_FAMILY, 1u8)
-}
-
-priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
-    let p = st.pal
-    let root_style = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        pad: ui.Insets { left: POPOUT_PAD_X, top: SHADOW_TOP, right: POPOUT_PAD_X, bottom: 34.0, specified: true }
-    })
-    let card_style = v.style(ui.Style {
-        bg: .Some(rgb_to_ui_color(p.bg))
-        radius: 24.0
-        corners: .Rounded
-        border_w: 1.0
-        border: .Some(rgb_to_ui_color(p.border))
-        pad: ui.Insets.all(8.0)
-        clip_children: true
-        shadow_blur: 10.0
-        shadow_dy: 6.0
-        shadow_alpha: if p.light { 0.14 } else { 0.42 }
-    })
-    let frame_style = v.style(ui.Style {
-        bg: .Some(rgb_to_ui_color(p.bar_bg))
-        radius: 16.0
-        corners: .Rounded
-        clip_children: true
-    })
-    let text_well_style = v.style(ui.Style {
-        bg: .Some(rgb_to_ui_color(p.bar_bg))
-        radius: 16.0
-        corners: .Rounded
-        pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true }
-        clip_children: true
-    })
-    let body_style = v.style(ui.Style {
-        color: .Some(rgb_to_ui_color(p.fg))
-        font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG }
-    })
-    let title_style = v.style(ui.Style {
-        color: .Some(rgb_to_ui_color(p.fg))
-        font: ui.Font { size_pt: FONT_PT_META, face: FACE_MED }
-    })
-    let dims_style = v.style(ui.Style {
-        color: .Some(rgb_to_ui_color(p.muted))
-        font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG, tabular_digits: true }
-    })
-    let meta_row_style = v.style(ui.Style {
-        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 2.0, specified: true }
-    })
-    let clip_box = v.style(ui.Style { clip_children: true })
-
-    v.col("pop_root", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, snap: true, style: root_style }) { v =>
-        if st.is_text && st.text_lines.len() > 0u64 {
-            v.col("pop_card", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, snap: true, style: card_style }) { v =>
-                v.col("pop_txt_box", ui.Box { w: .Fixed { pt: POPOUT_TEXT_W }, h: .Hug, gap: 3.0, snap: true, style: text_well_style }) { v =>
-                    for i in 0..st.text_lines.len() {
-                        let line = st.text_lines[i]
-                        let disp = if line.is_empty() { " " } else { line }
-                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, align: .Center, snap: true, style: clip_box }) { v =>
-                            v.text("ln", disp, body_style)
-                        }
-                    }
-                }
-                v.row("pop_meta", ui.Box { w: .Fixed { pt: POPOUT_TEXT_W }, h: .Hug, align: .Center, gap: 8.0, snap: true, style: meta_row_style }) { v =>
-                    v.row("pop_tw", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: clip_box }) { v =>
-                        v.text("pop_t", truncate_text(st.title, 28u64), title_style)
-                    }
-                    if !st.dims.is_empty() {
-                        v.text("pop_d", st.dims, dims_style)
-                    }
-                }
-            }
-        } else if !st.img.is_none() && st.disp_w > 0.0 && st.disp_h > 0.0 {
-            let content_w = if st.disp_w > 196.0 { st.disp_w } else { 196.0 }
-            v.col("pop_card", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, snap: true, style: card_style }) { v =>
-                v.row("pop_img_box", ui.Box {
-                    w: .Fixed { pt: content_w }
-                    h: .Fixed { pt: st.disp_h }
-                    align: .Center
-                    justify: .Center
-                    snap: true
-                    style: frame_style
-                }) { v =>
-                    v.image("pop_img", ui.Size { w: st.disp_w, h: st.disp_h }, st.img)
-                }
-                v.row("pop_meta", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, align: .Center, gap: 8.0, snap: true, style: meta_row_style }) { v =>
-                    v.row("pop_tw", ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: clip_box }) { v =>
-                        v.text("pop_t", truncate_text(st.title, 26u64), title_style)
-                    }
-                    if !st.dims.is_empty() {
-                        v.text("pop_d", st.dims, dims_style)
-                    }
-                }
-            }
-        }
-    }
-}
-
-priv fn step_and_present_popout(mut sh: ui.Window, mut scene: ui.Scene<PopMsg>, st: PopoutViewState) needs { ui.WindowHost } {
-    let kind = scene.step_host_with(st, mut sh, draw_popout)
-    let active = scene.wants_frame()
-    if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
-        let _ = sh.present(mut scene, kind, active)
-    }
-}
-
-priv fn pump_popout_events(sh: ui.Window) needs { ui.WindowHost } {
-    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
-    let ev_buf = std.buf.filled<ui.engine.HostEvent>(8u64, empty_ev)
-    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 8u64)
-    let _ = sh.poll(0u64, mut into)
 }
 
 pub fn compute_popout_origin(disp_w: f32, disp_h: f32) -> (i32, i32) {
@@ -468,104 +313,6 @@ pub fn wrap_preview_text(raw: str, max_cols: u64, max_lines: u64) -> (Vec<str>, 
     (out, total_lines, total_chars)
 }
 
-priv fn ensure_popout_window(mut pop: ImagePopout, main_sh: ui.Window, pal: Palette) -> bool needs { ui.WindowHost, ui.WaylandHost } {
-    let dw: f32 = 1920.0
-    let dh: f32 = 1080.0
-    if main_sh.window_display() is .Some(dm) {
-        let fr = dm.frame_rect()
-        if fr.w >= 320.0 && fr.h >= 240.0 {
-            dw = fr.w
-            dh = fr.h
-        }
-    }
-
-    let need_reopen = if pop.win is .Some(w) {
-        !w.is_open() || (dw - pop.disp_w_cached).abs() > 2.0 || (dh - pop.disp_h_cached).abs() > 2.0
-    } else {
-        true
-    }
-    if !need_reopen {
-        return true
-    }
-
-    close_popout(mut pop)
-    let (pop_left, pop_top) = compute_popout_origin(dw, dh)
-    let w = ui.Window.open_layer(
-        POPOUT_W,
-        POPOUT_H,
-        "Hemorrhagic Preview",
-        if pal.light { .Light } else { .Dark },
-        .OverlayHud { start_hidden: true, ignores_mouse: true },
-        ui.WaylandOptions {
-            layer: .Some(.Overlay)
-            top: .Some(pop_top)
-            left: .Some(pop_left)
-            exclusive_zone: -1
-            keyboard: .None
-        },
-    )
-    if !w.is_open() { return false }
-    register_popout_fonts(mut w)
-    pop.win = .Some(move w)
-    pop.scene = ui.Scene.new(POPOUT_W, POPOUT_H)
-    pop.disp_w_cached = dw
-    pop.disp_h_cached = dh
-    pop.visible = false
-    true
-}
-
-pub fn hide_popout(mut pop: ImagePopout) needs { ui.WindowHost } {
-    let win_opt = std.mem.take(mut pop.win)
-    if win_opt is .Some(w) {
-        let mw = move w
-        if !pop.view.img.is_none() {
-            mw.release_image(pop.view.img)
-            pop.view.img = ui.ImageId.none()
-        }
-        if pop.visible {
-            mw.set_visible(false)
-            pop.visible = false
-        }
-        pop.win = .Some(move mw)
-    } else {
-        pop.view.img = ui.ImageId.none()
-        pop.visible = false
-    }
-    pop.key = ""
-    pop.pending_key = ""
-    pop.pending_ns = 0u64
-    pop.inflight_key = ""
-    pop.view.is_text = false
-    pop.view.text_lines = []
-    pop.view.disp_w = 0.0
-    pop.view.disp_h = 0.0
-    pop.view.title = ""
-    pop.view.dims = ""
-}
-
-pub fn close_popout(mut pop: ImagePopout) needs { ui.WindowHost } {
-    let win_opt = std.mem.take(mut pop.win)
-    if win_opt is .Some(w) {
-        let mw = move w
-        if !pop.view.img.is_none() {
-            mw.release_image(pop.view.img)
-            pop.view.img = ui.ImageId.none()
-        }
-        mw.close()
-    }
-    pop.visible = false
-    pop.key = ""
-    pop.pending_key = ""
-    pop.pending_ns = 0u64
-    pop.inflight_key = ""
-    pop.view.is_text = false
-    pop.view.text_lines = []
-    pop.view.disp_w = 0.0
-    pop.view.disp_h = 0.0
-    pop.view.title = ""
-    pop.view.dims = ""
-}
-
 priv enum PopTarget {
     None
     Image { path: str, title: str }
@@ -636,13 +383,6 @@ priv fn entry_popout_target(sel: Entry) -> PopTarget {
     .None
 }
 
-priv fn selected_popout_target(s: AppState) -> PopTarget {
-    if !s.visible || !is_panel_open(s) || s.selected >= s.results.len() {
-        return .None
-    }
-    entry_popout_target(s.results[s.selected])
-}
-
 priv fn step_debounce(pending_key: str, pending_ns: u64, want_key: str) -> (bool, str, u64) {
     let now = std.perf.now_ns()
     if pending_key != want_key {
@@ -654,15 +394,6 @@ priv fn step_debounce(pending_key: str, pending_ns: u64, want_key: str) -> (bool
     (false, pending_key.clone(), pending_ns)
 }
 
-// Debounces uncached subprocess previews (PDF, video, EPUB, etc.) by 35ms so fast
-// keyboard scrolling stays locked at 60 FPS with zero stutter; cached hits skip debounce.
-priv fn debounce_ready(mut pop: ImagePopout, want_key: str) -> bool {
-    let (ready, nk, nns) = step_debounce(pop.pending_key, pop.pending_ns, want_key)
-    pop.pending_key = move nk
-    pop.pending_ns = nns
-    ready
-}
-
 priv fn format_image_dims(dims_override: str, img_w: u64, img_h: u64, orig_w: u64, orig_h: u64) -> str {
     if !dims_override.is_empty() {
         dims_override.clone()
@@ -671,93 +402,6 @@ priv fn format_image_dims(dims_override: str, img_w: u64, img_h: u64, orig_w: u6
     } else {
         "${img_w}×${img_h}"
     }
-}
-
-priv fn present_popout_unchanged(mut pop: ImagePopout, pal: Palette) needs { ui.WindowHost } {
-    if !pop.visible { return }
-    let win_opt = std.mem.take(mut pop.win)
-    if win_opt is .Some(w) {
-        let mw = move w
-        if pop.view.pal.light != pal.light {
-            let _ = mw.set_theme(if pal.light { .Light } else { .Dark })
-            pop.view.pal = pal
-            pop.scene.invalidate()
-            step_and_present_popout(mut mw, mut pop.scene, pop.view)
-        }
-        pump_popout_events(mw)
-        pop.win = .Some(move mw)
-    }
-}
-
-priv fn show_popout_image(mut pop: ImagePopout, main_sh: ui.Window, pal: Palette, want_key: str, dec: DecodedPreview, title: str, dims_override: str) needs { ui.WindowHost, ui.WaylandHost } {
-    if !ensure_popout_window(mut pop, main_sh, pal) {
-        pop.key = want_key.clone()
-        return
-    }
-    let win_opt = std.mem.take(mut pop.win)
-    let .Some(w) = win_opt else { return }
-    let mw = move w
-
-    if pop.view.pal.light != pal.light {
-        let _ = mw.set_theme(if pal.light { .Light } else { .Dark })
-    }
-    if !pop.view.img.is_none() {
-        mw.release_image(pop.view.img)
-        pop.view.img = ui.ImageId.none()
-    }
-    pop.view.pal = pal
-    pop.view.is_text = false
-    pop.view.text_lines = []
-    pop.view.img = mw.upload_image(dec.rgba.view_of(), dec.w, dec.h)
-    pop.view.disp_w = dec.w.to_f32()
-    pop.view.disp_h = dec.h.to_f32()
-    pop.view.title = title.clone()
-    pop.view.dims = format_image_dims(dims_override, dec.w, dec.h, dec.orig_w, dec.orig_h)
-    pop.key = want_key.clone()
-
-    if !pop.visible {
-        mw.set_visible(true)
-        pop.visible = true
-    }
-    pop.scene.invalidate()
-    step_and_present_popout(mut mw, mut pop.scene, pop.view)
-    pump_popout_events(mw)
-    pop.win = .Some(move mw)
-}
-
-priv fn show_popout_lines(mut pop: ImagePopout, main_sh: ui.Window, pal: Palette, want_key: str, move lines: Vec<str>, title: str, dims: str) needs { ui.WindowHost, ui.WaylandHost } {
-    if !ensure_popout_window(mut pop, main_sh, pal) {
-        pop.key = want_key.clone()
-        return
-    }
-    let win_opt = std.mem.take(mut pop.win)
-    let .Some(w) = win_opt else { return }
-    let mw = move w
-
-    if pop.view.pal.light != pal.light {
-        let _ = mw.set_theme(if pal.light { .Light } else { .Dark })
-    }
-    if !pop.view.img.is_none() {
-        mw.release_image(pop.view.img)
-        pop.view.img = ui.ImageId.none()
-    }
-    pop.view.pal = pal
-    pop.view.is_text = true
-    pop.view.text_lines = move lines
-    pop.view.disp_w = 0.0
-    pop.view.disp_h = 0.0
-    pop.view.title = title.clone()
-    pop.view.dims = dims.clone()
-    pop.key = want_key.clone()
-
-    if !pop.visible {
-        mw.set_visible(true)
-        pop.visible = true
-    }
-    pop.scene.invalidate()
-    step_and_present_popout(mut mw, mut pop.scene, pop.view)
-    pump_popout_events(mw)
-    pop.win = .Some(move mw)
 }
 
 priv fn pop_target_key(t: PopTarget) -> str {
@@ -773,274 +417,6 @@ priv fn pop_target_key(t: PopTarget) -> str {
         .DirList { path, .. } => "dir:${path}"
         .Archive { path, .. } => "arc:${path}"
         .Text { key, .. } => key.clone()
-    }
-}
-
-priv fn dispatch_async_preview(
-    mut pop: ImagePopout,
-    req_ch: std.sync.Channel<PreviewReq>,
-    latest_gen: std.sync.Atomic<u64>,
-    pal: Palette,
-    kind: PreviewJobKind,
-    want_key: str,
-    path: str,
-    title: str,
-    sub: str,
-    home: str,
-    cpath: str,
-) needs { ui.WindowHost } {
-    if want_key == pop.inflight_key {
-        present_popout_unchanged(mut pop, pal)
-        return
-    }
-    if !debounce_ready(mut pop, want_key) {
-        present_popout_unchanged(mut pop, pal)
-        return
-    }
-    let gen = latest_gen.fetch_add(1u64, .AcqRel) + 1u64
-    pop.inflight_key = want_key.clone()
-    let _ = req_ch.try_send(PreviewReq {
-        gen
-        kind
-        want_key: want_key.clone()
-        path: path.clone()
-        title: title.clone()
-        sub: sub.clone()
-        home: home.clone()
-        cpath: cpath.clone()
-        max_w: POPOUT_IMG_MAX_W
-        max_h: POPOUT_IMG_MAX_H
-    })
-    present_popout_unchanged(mut pop, pal)
-}
-
-pub fn sync_image_popout(
-    mut pop: ImagePopout,
-    req_ch: std.sync.Channel<PreviewReq>,
-    res_ch: std.sync.Channel<PreviewRes>,
-    latest_gen: std.sync.Atomic<u64>,
-    s: AppState,
-    main_sh: ui.Window,
-) needs { ui.WindowHost, ui.WaylandHost, std.sys.Process, std.sys.Fs } {
-    let target = selected_popout_target(s)
-    let cur_key = pop_target_key(target)
-
-    // Drain any completed async decode results from the background worker without blocking.
-    let ready: Option<PreviewRes> = .None
-    loop {
-        match res_ch.try_recv() {
-            .Ok(res) => {
-                if !cur_key.is_empty() && res.want_key == cur_key {
-                    ready = .Some(move res)
-                }
-            }
-            .Err(_) => break
-        }
-    }
-    if ready is .Some(res) {
-        pop.inflight_key = ""
-        pop.pending_key = ""
-        pop.pending_ns = 0u64
-        if res.img is .Some(dec) {
-            show_popout_image(mut pop, main_sh, s.pal, res.want_key, dec, res.title, res.dims)
-        } else if res.lines.len() > 0u64 {
-            show_popout_lines(mut pop, main_sh, s.pal, res.want_key, move res.lines, res.title, res.dims)
-        } else {
-            hide_popout(mut pop)
-            pop.key = res.want_key
-        }
-        return
-    }
-
-    match target {
-        .None => {
-            if pop.visible || !pop.key.is_empty() || !pop.inflight_key.is_empty() || !pop.pending_key.is_empty() {
-                let _ = latest_gen.fetch_add(1u64, .AcqRel)
-                hide_popout(mut pop)
-            }
-            return
-        }
-        .Image { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let cpath = thumb_cache_path(s.idx.home, "img", path)
-            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
-                let _ = latest_gen.fetch_add(1u64, .AcqRel)
-                pop.pending_key = ""
-                pop.inflight_key = ""
-                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, "")
-                return
-            }
-            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Image, cur_key, path, title, "", s.idx.home, cpath)
-        }
-        .Video { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let cpath = thumb_cache_path(s.idx.home, "vid", path)
-            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
-                let _ = latest_gen.fetch_add(1u64, .AcqRel)
-                pop.pending_key = ""
-                pop.inflight_key = ""
-                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, "video")
-                return
-            }
-            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Video, cur_key, path, title, "", s.idx.home, cpath)
-        }
-        .Pdf { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let cpath = thumb_cache_path(s.idx.home, "pdf", path)
-            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, pages)) {
-                let _ = latest_gen.fetch_add(1u64, .AcqRel)
-                pop.pending_key = ""
-                pop.inflight_key = ""
-                let dims = if pages == 1u64 { "1 page" } else if pages > 1u64 { "${pages} pages" } else { "PDF" }
-                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, dims)
-                return
-            }
-            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Pdf, cur_key, path, title, "", s.idx.home, cpath)
-        }
-        .Epub { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let cpath = thumb_cache_path(s.idx.home, "epub", path)
-            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, ch)) {
-                let _ = latest_gen.fetch_add(1u64, .AcqRel)
-                pop.pending_key = ""
-                pop.inflight_key = ""
-                let dims = if ch > 0u64 { "${ch} ch" } else { "EPUB" }
-                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, dims)
-                return
-            }
-            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Epub, cur_key, path, title, "", s.idx.home, cpath)
-        }
-        .Audio { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let cpath = thumb_cache_path(s.idx.home, "aud", path)
-            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
-                let _ = latest_gen.fetch_add(1u64, .AcqRel)
-                pop.pending_key = ""
-                pop.inflight_key = ""
-                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, "cover")
-                return
-            }
-            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .Audio, cur_key, path, title, "", s.idx.home, cpath)
-        }
-        .MusicArt { uri, title, sub } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let dims = if !sub.is_empty() { truncate_text(sub, 20u64) } else { "album art" }
-            let cpath = thumb_cache_path(s.idx.home, "mus", uri)
-            if load_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((dec, _)) {
-                let _ = latest_gen.fetch_add(1u64, .AcqRel)
-                pop.pending_key = ""
-                pop.inflight_key = ""
-                show_popout_image(mut pop, main_sh, s.pal, cur_key, dec, title, dims)
-                return
-            }
-            dispatch_async_preview(mut pop, req_ch, latest_gen, s.pal, .MusicArt, cur_key, uri, title, sub, s.idx.home, cpath)
-        }
-        .FileText { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let _ = latest_gen.fetch_add(1u64, .AcqRel)
-            pop.inflight_key = ""
-            pop.pending_key = ""
-            let .Some(body) = read_text_file_preview(path, 8192u64) else {
-                hide_popout(mut pop)
-                pop.key = cur_key
-                return
-            }
-            let (lines, total_lines, total_chars) = wrap_preview_text(body, POPOUT_TEXT_COLS, POPOUT_TEXT_MAX_LINES)
-            if lines.len() == 0u64 {
-                hide_popout(mut pop)
-                pop.key = cur_key
-                return
-            }
-            let dims = if total_lines > 1u64 { "${total_lines}L · ${total_chars}c" } else { "${total_chars}c" }
-            show_popout_lines(mut pop, main_sh, s.pal, cur_key, move lines, title, dims)
-        }
-        .DirList { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let _ = latest_gen.fetch_add(1u64, .AcqRel)
-            pop.inflight_key = ""
-            pop.pending_key = ""
-            let .Some((lines, total)) = read_dir_preview_lines(path, POPOUT_TEXT_MAX_LINES) else {
-                hide_popout(mut pop)
-                pop.key = cur_key
-                return
-            }
-            let dims = if total == 1u64 { "1 item" } else { "${total} items" }
-            show_popout_lines(mut pop, main_sh, s.pal, cur_key, move lines, title, dims)
-        }
-        .Archive { path, title } => {
-            if cur_key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let _ = latest_gen.fetch_add(1u64, .AcqRel)
-            pop.inflight_key = ""
-            pop.pending_key = ""
-            let .Some((lines, total)) = read_archive_preview_lines(path, POPOUT_TEXT_MAX_LINES) else {
-                hide_popout(mut pop)
-                pop.key = cur_key
-                return
-            }
-            let dims = if total == 1u64 { "1 entry" } else { "${total} entries" }
-            show_popout_lines(mut pop, main_sh, s.pal, cur_key, move lines, title, dims)
-        }
-        .Text { key, raw, blob_path, title } => {
-            if key == pop.key {
-                present_popout_unchanged(mut pop, s.pal)
-                return
-            }
-            let _ = latest_gen.fetch_add(1u64, .AcqRel)
-            pop.inflight_key = ""
-            pop.pending_key = ""
-            let body = if !blob_path.is_empty() {
-                let bytes = std.sys.Fs.read_regular_bounded(blob_path, 8192u64) catch {
-                    std.sys.IoError { .. } => {
-                        hide_popout(mut pop)
-                        pop.key = key
-                        return
-                    }
-                }
-                std.text.from_utf8_lossy(bytes.view_of())
-            } else {
-                raw
-            }
-            if body.trim().is_empty() {
-                hide_popout(mut pop)
-                pop.key = key
-                return
-            }
-            let (lines, total_lines, total_chars) = wrap_preview_text(body, POPOUT_TEXT_COLS, POPOUT_TEXT_MAX_LINES)
-            if lines.len() == 0u64 {
-                hide_popout(mut pop)
-                pop.key = key
-                return
-            }
-            let dims = if total_lines > 1u64 { "${total_lines}L · ${total_chars}c" } else { "${total_chars}c" }
-            show_popout_lines(mut pop, main_sh, s.pal, key, move lines, title, dims)
-        }
     }
 }
 
@@ -1451,7 +827,6 @@ test "sync_headless_popout handles non-previewable, text, cached HTM1, and async
             want_key: dispatched.want_key.clone()
             title: "cover.pdf"
             dims: "12 pages"
-            img: .None
             cache_path: pdf_cpath.clone()
             img_w: 120u64
             img_h: 160u64
