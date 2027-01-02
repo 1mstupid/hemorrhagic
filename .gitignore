@@ -13,3 +13,4 @@ devenv.local.yaml
 /hemorrhagic
 result
 result-*
+ui-rs/target/
