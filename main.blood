@@ -2339,16 +2339,15 @@ test "finalize_panel_reveal invalidates scene so populated results and hints ren
 }
 
 test "apply_async_dns_update preserves selected entry identity when DNS inserts at slot 7 under cursor" {
-    let f_arena = std.bytes.Bytes.new()
-    let f_recs: Vec<FileRec> = []
+    let bmks: Vec<Entry> = []
     for i in 0..10u64 {
-        f_recs.push(make_file_rec(mut f_arena, "Projects/p${i}/main.rs", false, 2u64, false))
+        bmks.push(make_entry(.Bookmark, "main.rs ref ${i}", "docs.dev", "https://docs.dev/${i}/main.rs", "docs.dev", "main.rs ref ${i} docs.dev", false, 0u64, false))
     }
     let st = AppState {
         pal: Palette {}
-        idx: Index { home: "/home/waltz", file_arena: move f_arena, files: move f_recs }
+        idx: Index { home: "/home/waltz", bookmarks: move bmks }
         matcher: fuzzy.Matcher.new(.Insensitive)
-        scope: .Unified
+        scope: .Bookmarks
         query: "main.rs"
         visible: true
     }
@@ -2362,5 +2361,32 @@ test "apply_async_dns_update preserves selected entry identity when DNS inserts 
         assert changed
         assert (st.results[7].kind is .Web) && st.results[7].value == "https://main.rs"
         assert st.selected == 8u64 && st.results[st.selected].value == chosen_before
+    }
+
+    // Unified trailing Web section also preserves selection
+    let f_arena = std.bytes.Bytes.new()
+    let f_recs: Vec<FileRec> = [
+        make_file_rec(mut f_arena, "Projects/a/main.rs", false, 2u64, false),
+        make_file_rec(mut f_arena, "Projects/b/main.rs", false, 2u64, false),
+        make_file_rec(mut f_arena, "Projects/c/main.rs", false, 2u64, false),
+        make_file_rec(mut f_arena, "Projects/d/main.rs", false, 2u64, false),
+    ]
+    let st_u = AppState {
+        pal: Palette {}
+        idx: Index { home: "/home/waltz", file_arena: move f_arena, files: move f_recs }
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        scope: .Unified
+        query: "main.rs"
+        visible: true
+    }
+    provide { std.sys.Host } {
+        recompute(mut st_u)
+        assert st_u.results.len() == 4u64
+        st_u.selected = 2u64
+        let chosen_u = st_u.results[2].value.clone()
+        let changed_u = apply_async_dns_update(mut st_u, "main.rs", .Found)
+        assert changed_u
+        assert st_u.results.len() == 4u64 && (st_u.results[3].kind is .Web) && st_u.results[3].value == "https://main.rs"
+        assert st_u.selected == 2u64 && st_u.results[st_u.selected].value == chosen_u
     }
 }

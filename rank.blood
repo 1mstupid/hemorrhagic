@@ -932,6 +932,157 @@ priv fn collect_apps_filtered_topk(
     }
 }
 
+pub const UNIFIED_SECTION_CAP: u64 = 3u64
+
+pub fn unified_section_label(kind: EntryKind) -> str {
+    match kind {
+        .Window => "Windows"
+        .App => "Applications"
+        .Tab => "Tabs"
+        .Bookmark => "Bookmarks"
+        .File => "Files"
+        .Dir => "Files"
+        .Music => "Music"
+        .Action => "Actions"
+        .Web => "Web"
+        _ => ""
+    }
+}
+
+priv fn build_bookmark_url_map(bookmarks: [Entry]) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..bookmarks.len() {
+        let nu = normalize_dedup_url(bookmarks[i].value)
+        if !nu.is_empty() && !m.contains(nu) {
+            m.insert(move nu, i)
+        }
+    }
+    m
+}
+
+priv fn build_open_tab_url_set(tabs: [Entry]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for t in tabs {
+        let nu = normalize_dedup_url(t.extra)
+        if !nu.is_empty() {
+            s.insert(move nu)
+        }
+    }
+    s
+}
+
+priv fn results_contain_url(entries: [Entry], url: str) -> bool {
+    let want = normalize_dedup_url(url)
+    if want.is_empty() { return false }
+    for e in entries {
+        if e.kind is .Tab {
+            if normalize_dedup_url(e.extra) == want { return true }
+        } else if e.kind is .Bookmark {
+            if normalize_dedup_url(e.value) == want { return true }
+        }
+    }
+    false
+}
+
+priv fn collect_unified_tabs_topk(
+    mut m: fuzzy.Matcher,
+    tabs: [Entry],
+    bookmarks: [Entry],
+    bmk_by_url: Map<str, u64>,
+    frec: Frecency,
+    pick_key: str,
+    now_sec: i64,
+    term: str,
+    needle_bytes: [u8],
+    needle_low: str,
+    kind_bonus: i64,
+    min_score: i64,
+    cap: u64,
+    mut top: Vec<ScoreRef>,
+) {
+    let tokens = split_file_tokens(term)
+    let has_pick = !pick_key.is_empty()
+    let has_bmk_map = bmk_by_url.len() > 0u64
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        let best_opt = score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), t, kind_bonus)
+        let tab_key = frecency_key(t)
+        let bmk_key = ""
+        if has_bmk_map {
+            let norm_u = normalize_dedup_url(t.extra)
+            if !norm_u.is_empty() && bmk_by_url.contains(norm_u) {
+                let b_ix = bmk_by_url.get(norm_u) catch { NotFound {} => bookmarks.len() }
+                if b_ix < bookmarks.len() {
+                    let b = bookmarks[b_ix]
+                    bmk_key = frecency_key(b)
+                    if score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), b, kind_bonus) is .Some(b_sc) {
+                        best_opt = match best_opt {
+                            .Some(t_sc) => .Some(if b_sc > t_sc { b_sc } else { t_sc })
+                            .None => .Some(b_sc)
+                        }
+                    }
+                }
+            }
+        }
+        if best_opt is .Some(sc0) {
+            let fb_t = frecency_bonus_for_key(frec, tab_key, now_sec)
+            let fb_b = frecency_bonus_for_key(frec, bmk_key, now_sec)
+            let fb = if fb_b > fb_t { fb_b } else { fb_t }
+            let pb = if has_pick && ((!tab_key.is_empty() && tab_key == pick_key) || (!bmk_key.is_empty() && bmk_key == pick_key)) {
+                500i64
+            } else {
+                0i64
+            }
+            let sc = sc0 + fb + pb
+            if sc >= min_score {
+                topk_push(mut top, cap, ScoreRef { bucket: 2u8, idx: i, score: sc, title_len: t.title.len() })
+            }
+        }
+    }
+}
+
+priv fn collect_bookmarks_filtered_topk(
+    mut m: fuzzy.Matcher,
+    bookmarks: [Entry],
+    open_tab_urls: Set<str>,
+    frec: Frecency,
+    pick_key: str,
+    now_sec: i64,
+    term: str,
+    needle_bytes: [u8],
+    needle_low: str,
+    kind_bonus: i64,
+    min_score: i64,
+    cap: u64,
+    mut top: Vec<ScoreRef>,
+) {
+    let tokens = split_file_tokens(term)
+    let has_pick = !pick_key.is_empty()
+    let has_tabs = open_tab_urls.len() > 0u64
+    for i in 0..bookmarks.len() {
+        let e = bookmarks[i]
+        if has_tabs && open_tab_urls.contains(normalize_dedup_url(e.value)) { continue }
+        if score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), e, kind_bonus) is .Some(sc0) {
+            let key = frecency_key(e)
+            let fb = frecency_bonus_for_key(frec, key, now_sec)
+            let pb = if has_pick && key == pick_key { 500i64 } else { 0i64 }
+            let sc = sc0 + fb + pb
+            if sc >= min_score {
+                topk_push(mut top, cap, ScoreRef { bucket: 3u8, idx: i, score: sc, title_len: e.title.len() })
+            }
+        }
+    }
+}
+
+priv fn append_materialized(mut out: Vec<Entry>, refs: [ScoreRef], idx: Index, path_entries: [Entry], limit: u64) {
+    if refs.len() == 0u64 || out.len() >= limit { return }
+    let mat = materialize_refs(refs, idx, path_entries)
+    for e in mat {
+        if out.len() >= limit { break }
+        out.push(e.clone())
+    }
+}
+
 priv fn insert_dns_entry_clamped(mut out: Vec<Entry>, move web_e: Entry, limit: u64) {
     if limit == 0u64 { return }
     let max_slot = if DNS_MAX_SLOT < limit { DNS_MAX_SLOT } else { limit - 1u64 }
@@ -1218,23 +1369,30 @@ pub fn rank_scoped_full(
             if term.is_empty() {
                 return top_by_frecency(idx.bookmarks.view_of(), idx.frecency, now_sec, limit)
             }
-            let out: Vec<Entry> = []
+            let nb = std.bytes.of_str(term)
+            let nl = std.text.ascii_lower_str(term)
+            let top: Vec<ScoreRef> = Vec.with_capacity(limit)
+            collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 120i64, -100000i64, limit, mut top)
+            let ranked = materialize_refs(top.view_of(), idx, path_entries)
+
+            let out: Vec<Entry> = Vec.with_capacity(limit)
             let has_direct_web = false
             if match_web_direct_with(term, idx.user_bangs.view_of()) is .Some(wm) {
                 has_direct_web = true
-                let extra = if wm.is_direct_url { term.clone() } else { "" }
-                out.push(make_entry(.Web, wm.title, wm.subtitle, wm.url, extra, term, false, 0u64, false))
+                if (!wm.is_direct_url || !results_contain_url(ranked.view_of(), wm.url)) && out.len() < limit {
+                    let extra = if wm.is_direct_url { term.clone() } else { "" }
+                    out.push(make_entry(.Web, wm.title, wm.subtitle, wm.url, extra, term, false, 0u64, false))
+                }
             }
-            let nb = std.bytes.of_str(term)
-            let nl = std.text.ascii_lower_str(term)
-            let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
-            let top: Vec<ScoreRef> = Vec.with_capacity(rem)
-            collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 120i64, -100000i64, rem, mut top)
-            let ranked = materialize_refs(top.view_of(), idx, path_entries)
-            for r in ranked { out.push(r.clone()) }
+            for r in ranked {
+                if out.len() >= limit { break }
+                out.push(r.clone())
+            }
             if !has_direct_web {
                 if maybe_dns_confirmed_entry(term, dns_confirmed_host) is .Some(dns_e) {
-                    insert_dns_entry_clamped(mut out, move dns_e, limit)
+                    if !results_contain_url(out.view_of(), dns_e.value) {
+                        insert_dns_entry_clamped(mut out, move dns_e, limit)
+                    }
                 }
             }
             return out
@@ -1332,43 +1490,72 @@ pub fn rank_scoped_full(
         return out
     }
 
-    let out: Vec<Entry> = []
-    let has_direct_web = false
-    if match_web_direct_with(raw_query, idx.user_bangs.view_of()) is .Some(wm) {
-        has_direct_web = true
-        let extra = if wm.is_direct_url { term.clone() } else { "" }
-        out.push(make_entry(.Web, wm.title, wm.subtitle, wm.url, extra, term, false, 0u64, false))
-    }
-
+    if limit == 0u64 { return [] }
     let nb = std.bytes.of_str(term)
     let nl = std.text.ascii_lower_str(term)
-    let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
-    let top: Vec<ScoreRef> = Vec.with_capacity(rem)
+    let sec_cap = if limit < UNIFIED_SECTION_CAP { limit } else { UNIFIED_SECTION_CAP }
 
-    collect_unified_windows_topk(mut m, idx.windows.view_of(), idx.apps.view_of(), idx.class_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 320i64, 10i64, rem, mut top)
-    collect_apps_filtered_topk(mut m, idx.apps.view_of(), suppressed_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 280i64, 10i64, rem, mut top)
+    let top_win: Vec<ScoreRef> = Vec.with_capacity(sec_cap)
+    let top_app: Vec<ScoreRef> = Vec.with_capacity(sec_cap)
+    let top_tab: Vec<ScoreRef> = Vec.with_capacity(sec_cap)
+    let top_bmk: Vec<ScoreRef> = Vec.with_capacity(sec_cap)
+    let top_file: Vec<ScoreRef> = Vec.with_capacity(sec_cap)
+    let top_mus: Vec<ScoreRef> = Vec.with_capacity(sec_cap)
+    let top_act: Vec<ScoreRef> = Vec.with_capacity(sec_cap)
+
+    collect_unified_windows_topk(mut m, idx.windows.view_of(), idx.apps.view_of(), idx.class_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 320i64, 10i64, sec_cap, mut top_win)
+    collect_apps_filtered_topk(mut m, idx.apps.view_of(), suppressed_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 280i64, 10i64, sec_cap, mut top_app)
     if term.len() >= 2u64 {
-        collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 220i64, 20i64, rem, mut top)
-        collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 180i64, 20i64, rem, mut top)
-        collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 160i64, 240i64, rem, mut top)
-        collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 80i64, 140i64, rem, mut top)
-        collect_file_recs_topk(mut m, 4u8, idx.file_arena.view_of(), idx.files.view_of(), idx.home, "", idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 40i64, 20i64, rem, mut top)
+        let bmk_by_url = if idx.tabs.len() > 0u64 && idx.bookmarks.len() > 0u64 {
+            build_bookmark_url_map(idx.bookmarks.view_of())
+        } else {
+            Map.new()
+        }
+        let open_tab_urls = if idx.tabs.len() > 0u64 && idx.bookmarks.len() > 0u64 {
+            build_open_tab_url_set(idx.tabs.view_of())
+        } else {
+            Set.new()
+        }
+        collect_unified_tabs_topk(mut m, idx.tabs.view_of(), idx.bookmarks.view_of(), bmk_by_url, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 220i64, 20i64, sec_cap, mut top_tab)
+        collect_bookmarks_filtered_topk(mut m, idx.bookmarks.view_of(), open_tab_urls, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 180i64, 20i64, sec_cap, mut top_bmk)
+        collect_file_recs_topk(mut m, 4u8, idx.file_arena.view_of(), idx.files.view_of(), idx.home, "", idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 40i64, 20i64, sec_cap, mut top_file)
+        collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 80i64, 140i64, sec_cap, mut top_mus)
+        collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 160i64, 240i64, sec_cap, mut top_act)
     }
 
-    let ranked = materialize_refs(top.view_of(), idx, path_entries)
-    for r in ranked {
-        out.push(r.clone())
+    let local_out: Vec<Entry> = Vec.with_capacity(limit)
+    append_materialized(mut local_out, top_win.view_of(), idx, path_entries, limit)
+    append_materialized(mut local_out, top_app.view_of(), idx, path_entries, limit)
+    append_materialized(mut local_out, top_tab.view_of(), idx, path_entries, limit)
+    append_materialized(mut local_out, top_bmk.view_of(), idx, path_entries, limit)
+    append_materialized(mut local_out, top_file.view_of(), idx, path_entries, limit)
+    append_materialized(mut local_out, top_mus.view_of(), idx, path_entries, limit)
+    append_materialized(mut local_out, top_act.view_of(), idx, path_entries, limit)
+
+    let out: Vec<Entry> = Vec.with_capacity(limit)
+    let has_web_url = false
+    if match_web_direct_with(raw_query, idx.user_bangs.view_of()) is .Some(wm) {
+        has_web_url = true
+        if (!wm.is_direct_url || !results_contain_url(local_out.view_of(), wm.url)) && out.len() < limit {
+            let extra = if wm.is_direct_url { term.clone() } else { "" }
+            out.push(make_entry(.Web, wm.title, wm.subtitle, wm.url, extra, term, false, 0u64, false))
+        }
+    }
+    for e in local_out {
+        if out.len() >= limit { break }
+        out.push(e.clone())
     }
 
-    let has_dns_web = false
-    if !has_direct_web {
+    if !has_web_url {
         if maybe_dns_confirmed_entry(term, dns_confirmed_host) is .Some(dns_e) {
-            insert_dns_entry_clamped(mut out, move dns_e, limit)
-            has_dns_web = true
+            has_web_url = true
+            if !results_contain_url(out.view_of(), dns_e.value) && out.len() < limit {
+                out.push(move dns_e)
+            }
         }
     }
 
-    if !has_direct_web && !has_dns_web && term.len() >= 2u64 && out.len() < limit {
+    if !has_web_url && term.len() >= 2u64 && out.len() < limit {
         let fb = fallback_search(term)
         out.push(make_entry(.Web, fb.title, fb.subtitle, fb.url, "", term, false, 0u64, false))
     }
@@ -1508,11 +1695,22 @@ test "DNS-confirmed bare domains appear below local matches, clamped within page
     let r_unconf = rank_scoped_full(mut m, idx, .Unified, "", "comix.st", [], "", 0i64, 12u64)
     assert r_unconf.len() == 1u64 && r_unconf[0].subtitle == "Search DuckDuckGo"
 
-    // 11 matching local main.rs files -> local files stay rows 0..6, confirmed https://main.rs clamped at row 7 (page 1)
+    // 11 matching local main.rs files -> Unified Files section is capped at 3, confirmed https://main.rs lands in trailing Web section (row 3, still page 1)
     let r_main = rank_scoped_full(mut m, idx, .Unified, "", "main.rs", [], "main.rs", 0i64, 12u64)
-    assert r_main.len() >= 8u64
-    assert r_main[0].kind is .File
-    assert (r_main[7].kind is .Web) && r_main[7].value == "https://main.rs"
+    assert r_main.len() == 4u64
+    assert r_main[0].kind is .File && r_main[1].kind is .File && r_main[2].kind is .File
+    assert (r_main[3].kind is .Web) && r_main[3].value == "https://main.rs"
+
+    // Flat .Bookmarks scope (10 matching bookmarks) still clamps confirmed https://main.rs at slot 7 (page 1)
+    let bmks: Vec<Entry> = []
+    for i in 0..10u64 {
+        bmks.push(make_entry(.Bookmark, "main.rs guide ${i}", "docs.dev", "https://docs.dev/${i}/main.rs", "docs.dev", "main.rs guide ${i} docs.dev", false, 0u64, false))
+    }
+    let idx_b = Index { home: "/home/waltz", bookmarks: move bmks }
+    let r_bmk = rank_scoped_full(mut m, idx_b, .Bookmarks, "", "main.rs", [], "main.rs", 0i64, 12u64)
+    assert r_bmk.len() >= 8u64
+    assert r_bmk[0].kind is .Bookmark
+    assert (r_bmk[7].kind is .Web) && r_bmk[7].value == "https://main.rs"
 }
 
 test "Shell scope ranks MRU history when empty, keeps raw command at row 0, and ranks history, PATH, and path args" {
@@ -1578,4 +1776,104 @@ test "broot-style file search handles slash paths, multi-token AND, dotfiles, an
     assert r_sub.len() == 1u64 && r_sub[0].value.ends_with("alacritty/default.nix")
     let r_sub_out = rank_scoped_with_root(mut m, idx, .Files, "/home/waltz/Projects/nixos", "main.rs", [], 0i64, 10u64)
     assert r_sub_out.len() == 0u64
+}
+
+test "Unified deduplicates open Tabs against Bookmarks, inherits bookmark metadata/frecency, suppresses duplicate Web rows, and keeps Ctrl+b full" {
+    let frec = Frecency {}
+    let b_reddit = make_entry(.Bookmark, "r/unixporn", "Other bookmarks · www.reddit.com", "https://www.reddit.com/r/unixporn/", "www.reddit.com", "r/unixporn Other bookmarks www.reddit.com https://www.reddit.com/r/unixporn/", false, 0u64, false)
+    let b_monkey = make_entry(.Bookmark, "Monkeytype", "Other bookmarks · monkeytype.com", "https://monkeytype.com/", "monkeytype.com", "Monkeytype Other bookmarks monkeytype.com https://monkeytype.com/", false, 0u64, false)
+    frecency_record(mut frec, b_reddit, 1000i64)
+    frecency_record_query(mut frec, "ricing", b_reddit)
+
+    let t_reddit = make_entry(.Tab, "r/unixporn - *NIX customization", "www.reddit.com", "tab-1", "https://www.reddit.com/r/unixporn", "r/unixporn - *NIX customization www.reddit.com https://www.reddit.com/r/unixporn", false, 0u64, false)
+    let t_other = make_entry(.Tab, "Orca Changelog", "orca.dev", "tab-2", "https://orca.dev/changelog", "Orca Changelog orca.dev https://orca.dev/changelog", false, 0u64, false)
+
+    let idx = Index {
+        home: "/home/waltz"
+        tabs: [t_other, t_reddit]
+        bookmarks: [b_reddit, b_monkey]
+        frecency: frec
+    }
+    let m = fuzzy.Matcher.new(.Insensitive)
+
+    // Matching by URL/title in Unified keeps open Tab and suppresses duplicate Bookmark
+    let r_uni = rank_scoped_full(mut m, idx, .Unified, "", "unixporn", [], "", 1000i64, 20u64)
+    let tab_hits: u64 = 0u64
+    let bmk_hits: u64 = 0u64
+    for e in r_uni {
+        if e.kind is .Tab && e.value == "tab-1" { tab_hits += 1u64 }
+        if e.kind is .Bookmark && e.value.contains("unixporn") { bmk_hits += 1u64 }
+    }
+    assert tab_hits == 1u64 && bmk_hits == 0u64
+
+    // Searching by bookmark folder ("Other bookmarks") still surfaces the open Tab via inherited metadata
+    let r_folder = rank_scoped_full(mut m, idx, .Unified, "", "Other bookmarks", [], "", 1000i64, 20u64)
+    assert r_folder.len() >= 2u64
+    assert (r_folder[0].kind is .Tab) && r_folder[0].value == "tab-1"
+    assert (r_folder[1].kind is .Bookmark) && r_folder[1].title == "Monkeytype"
+
+    // Direct URL and DNS-confirmed bare domain matching existing Bookmark/Tab do not emit duplicate .Web or DuckDuckGo fallback
+    let r_direct = rank_scoped_full(mut m, idx, .Unified, "", "https://monkeytype.com", [], "", 1000i64, 20u64)
+    assert r_direct.len() == 1u64 && (r_direct[0].kind is .Bookmark) && r_direct[0].title == "Monkeytype"
+
+    let r_dns = rank_scoped_full(mut m, idx, .Unified, "", "monkeytype.com", [], "monkeytype.com", 1000i64, 20u64)
+    assert r_dns.len() == 1u64 && (r_dns[0].kind is .Bookmark) && r_dns[0].title == "Monkeytype"
+
+    // Explicit .Bookmarks (Ctrl+b) keeps bookmarked URL even when open in a tab, yet suppresses duplicate .Web row
+    let r_bmk = rank_scoped_full(mut m, idx, .Bookmarks, "", "unixporn", [], "", 1000i64, 20u64)
+    assert r_bmk.len() == 1u64 && (r_bmk[0].kind is .Bookmark)
+
+    let r_bmk_direct = rank_scoped_full(mut m, idx, .Bookmarks, "", "https://monkeytype.com", [], "", 1000i64, 20u64)
+    assert r_bmk_direct.len() == 1u64 && (r_bmk_direct[0].kind is .Bookmark)
+}
+
+test "Unified groups non-empty results in fixed section order capped at 3 per section" {
+    let f_arena = std.bytes.Bytes.new()
+    let f_recs: Vec<FileRec> = [
+        make_file_rec(mut f_arena, "Projects/test1.rs", false, 1u64, false),
+        make_file_rec(mut f_arena, "Projects/test2.rs", false, 1u64, false),
+        make_file_rec(mut f_arena, "Projects/test3.rs", false, 1u64, false),
+        make_file_rec(mut f_arena, "Projects/test4.rs", false, 1u64, false),
+    ]
+    let idx = Index {
+        home: "/home/waltz"
+        windows: [
+            make_entry(.Window, "test-win-1", "cls · ws 1", "w1", "cls", "test-win-1", false, 0u64, false),
+        ]
+        apps: [
+            make_entry(.App, "TestApp", "Tool", "testapp", "testapp.desktop", "TestApp", false, 0u64, false),
+        ]
+        tabs: [
+            make_entry(.Tab, "Test Tab 1", "a.dev", "t1", "https://a.dev/test", "Test Tab 1 a.dev", false, 0u64, false),
+        ]
+        bookmarks: [
+            make_entry(.Bookmark, "Test Bmk 1", "b1.dev", "https://b1.dev", "b1.dev", "Test Bmk 1", false, 0u64, false),
+            make_entry(.Bookmark, "Test Bmk 2", "b2.dev", "https://b2.dev", "b2.dev", "Test Bmk 2", false, 0u64, false),
+            make_entry(.Bookmark, "Test Bmk 3", "b3.dev", "https://b3.dev", "b3.dev", "Test Bmk 3", false, 0u64, false),
+            make_entry(.Bookmark, "Test Bmk 4", "b4.dev", "https://b4.dev", "b4.dev", "Test Bmk 4", false, 0u64, false),
+        ]
+        file_arena: move f_arena
+        files: move f_recs
+        music: [
+            make_entry(.Music, "Test Track", "Artist · 3:00", "test.flac", "Artist", "Test Track Artist", false, 0u64, false),
+        ]
+        actions: [
+            make_entry(.Action, "Test Action", "act", "true", "test", "Test Action test", false, 0u64, false),
+        ]
+    }
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let r = rank_scoped_full(mut m, idx, .Unified, "", "test", [], "", 0i64, 40u64)
+
+    // Expected order: Windows(1), Applications(1), Tabs(1), Bookmarks(3), Files(3), Music(1), Actions(1), Web fallback(1) = 12
+    assert r.len() == 12u64
+    assert unified_section_label(r[0].kind) == "Windows"
+    assert unified_section_label(r[1].kind) == "Applications"
+    assert unified_section_label(r[2].kind) == "Tabs"
+    assert unified_section_label(r[3].kind) == "Bookmarks"
+    assert unified_section_label(r[5].kind) == "Bookmarks"
+    assert unified_section_label(r[6].kind) == "Files"
+    assert unified_section_label(r[8].kind) == "Files"
+    assert unified_section_label(r[9].kind) == "Music"
+    assert unified_section_label(r[10].kind) == "Actions"
+    assert unified_section_label(r[11].kind) == "Web"
 }
