@@ -1,10 +1,14 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::thread;
 
+use calloop::channel::{self, Event as ChannelEvent, Sender};
 use calloop::generic::Generic;
 use calloop::{Dispatcher, EventLoop, Interest, LoopHandle, Mode, PostAction};
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::compositor::{
+    CompositorHandler, CompositorState, FrameCallbackData, Region,
+};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::backend::WaylandError;
@@ -32,7 +36,8 @@ use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_han
 
 use crate::assets::AssetCache;
 use crate::input::{
-    apply_paste, map_key_to_event, read_clipboard_text, sync_frame_query, InputOutcome, TextInput,
+    apply_paste, map_key_to_event, read_clipboard_text, should_apply_paste, sync_frame_query,
+    InputOutcome, TextInput,
 };
 use crate::proto::{encode_ui_event, parse_daemon_msg, DaemonMsg, UiEvent, UiFrame, UiPopout};
 use crate::render::{compute_popout_origin, MainHitMap, Renderer, PANEL_H, PANEL_W, POPOUT_H, POPOUT_W};
@@ -136,13 +141,23 @@ impl LineBuffer {
     /// Flushes queued bytes to a non-blocking `UnixStream`.
     /// Returns `Ok(true)` when the outbox is completely drained.
     pub fn flush_to(&mut self, stream: &UnixStream) -> io::Result<bool> {
+        let mut writer = stream;
+        self.flush_to_writer(&mut writer)
+    }
+
+    pub(crate) fn flush_to_writer<W: Write>(&mut self, writer: &mut W) -> io::Result<bool> {
         let mut written = 0usize;
         let res = loop {
             if written >= self.outbox.len() {
                 break Ok(true);
             }
-            match (&*stream).write(&self.outbox[written..]) {
-                Ok(0) => break Ok(false),
+            match writer.write(&self.outbox[written..]) {
+                Ok(0) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "socket write returned 0 bytes",
+                    ))
+                }
                 Ok(n) => written += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(false),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -156,19 +171,69 @@ impl LineBuffer {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FramePacer {
+    configured: bool,
+    dirty: bool,
+    frame_pending: bool,
+}
+
+impl FramePacer {
+    pub(crate) fn mark_configured(&mut self) {
+        self.configured = true;
+        self.dirty = true;
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(crate) fn on_frame_done(&mut self) {
+        self.frame_pending = false;
+    }
+
+    pub(crate) fn should_render(&self) -> bool {
+        self.configured && self.dirty && !self.frame_pending
+    }
+
+    pub(crate) fn begin_commit(&mut self) {
+        self.dirty = false;
+        self.frame_pending = true;
+    }
+
+    pub(crate) fn cancel_commit(&mut self) {
+        self.dirty = false;
+        self.frame_pending = false;
+    }
+}
+
+pub(crate) fn popout_needs_recreate<T: PartialEq>(
+    popout_output: Option<&T>,
+    active_output: Option<&T>,
+) -> bool {
+    popout_output != active_output
+}
+
+struct PasteResult {
+    session_gen: u64,
+    paste_seq: u64,
+    text: Option<String>,
+}
+
 struct MainSurfaceState {
     layer: LayerSurface,
     pool: Option<SlotPool>,
     pool_scale: u32,
-    configured: bool,
+    pacer: FramePacer,
 }
 
 struct PopoutSurfaceState {
     layer: LayerSurface,
     pool: Option<SlotPool>,
     pool_scale: u32,
-    configured: bool,
+    pacer: FramePacer,
     origin: (i32, i32),
+    output: Option<wl_output::WlOutput>,
 }
 
 struct App {
@@ -195,6 +260,10 @@ struct App {
     renderer: Renderer,
     assets: AssetCache,
     sock_buf: LineBuffer,
+    paste_tx: Sender<PasteResult>,
+    session_gen: u64,
+    latest_paste_seq: u64,
+    paste_inflight: bool,
 
     main: Option<MainSurfaceState>,
     popout: Option<PopoutSurfaceState>,
@@ -202,15 +271,15 @@ struct App {
     text_input: TextInput,
     hover_row: Option<u64>,
     hit_map: Option<MainHitMap>,
-    dirty_main: bool,
-    dirty_popout: bool,
     popout_suppressed: bool,
     should_quit: bool,
 }
 
 impl App {
-    fn active_output(&self) -> Option<&wl_output::WlOutput> {
-        self.active_output.as_ref()
+    fn mark_main_dirty(&mut self) {
+        if let Some(main) = self.main.as_mut() {
+            main.pacer.mark_dirty();
+        }
     }
 
     fn sync_display_metrics(&mut self, emit_event: bool) {
@@ -262,10 +331,12 @@ impl App {
         self.disp_h = next_h;
         self.scale = next_scale;
 
-        if changed && self.main.is_some() {
-            self.dirty_main = true;
-            if self.popout.is_some() {
-                self.dirty_popout = true;
+        if changed {
+            if let Some(main) = self.main.as_mut() {
+                main.pacer.mark_dirty();
+            }
+            if let Some(pop) = self.popout.as_mut() {
+                pop.pacer.mark_dirty();
             }
         }
 
@@ -316,16 +387,25 @@ impl App {
             layer,
             pool: None,
             pool_scale: 0,
-            configured: false,
+            pacer: FramePacer::default(),
         });
     }
 
     fn ensure_popout_surface(&mut self) {
+        let active = self.active_output.clone();
         let origin = compute_popout_origin(self.disp_w, self.disp_h);
+        let needs_recreate = self
+            .popout
+            .as_ref()
+            .is_some_and(|pop| popout_needs_recreate(pop.output.as_ref(), active.as_ref()));
+        if needs_recreate {
+            self.destroy_popout();
+        }
         if let Some(pop) = self.popout.as_mut() {
             if pop.origin != origin {
                 pop.layer.set_margin(origin.1, 0, 0, origin.0);
                 pop.origin = origin;
+                pop.pacer.mark_dirty();
             }
             return;
         }
@@ -338,7 +418,7 @@ impl App {
             wl_surface,
             Layer::Overlay,
             Some("hemorrhagic-popout"),
-            self.active_output(),
+            active.as_ref(),
         );
         layer.set_layer(Layer::Overlay);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -353,14 +433,14 @@ impl App {
             layer,
             pool: None,
             pool_scale: 0,
-            configured: false,
+            pacer: FramePacer::default(),
             origin,
+            output: active,
         });
     }
 
     fn destroy_popout(&mut self) {
         self.popout = None;
-        self.dirty_popout = false;
     }
 
     fn teardown_hidden(&mut self) {
@@ -374,8 +454,7 @@ impl App {
         self.current_frame = None;
         self.surface_scale = None;
         self.active_output = None;
-        self.dirty_main = false;
-        self.dirty_popout = false;
+        self.session_gen = self.session_gen.wrapping_add(1);
         self.popout_suppressed = false;
     }
 
@@ -400,12 +479,14 @@ impl App {
                 let has_popout = !matches!(frame.popout, UiPopout::None);
                 self.current_frame = Some(frame);
                 self.ensure_main_surface();
-                self.dirty_main = true;
+                self.mark_main_dirty();
 
                 if has_popout {
                     if !self.popout_suppressed {
                         self.ensure_popout_surface();
-                        self.dirty_popout = true;
+                        if let Some(pop) = self.popout.as_mut() {
+                            pop.pacer.mark_dirty();
+                        }
                     }
                 } else {
                     self.destroy_popout();
@@ -421,7 +502,7 @@ impl App {
         }
     }
 
-    fn handle_key_event(&mut self, event: KeyEvent) {
+    fn handle_key_event(&mut self, event: KeyEvent, is_repeat: bool) {
         if self.main.is_none() || self.current_frame.as_ref().is_none_or(|f| !f.visible) {
             return;
         }
@@ -431,26 +512,59 @@ impl App {
             event.keysym,
             event.utf8.as_deref(),
             self.modifiers,
+            is_repeat,
         ) {
             InputOutcome::None => {}
             InputOutcome::Redraw => {
-                self.dirty_main = true;
+                self.mark_main_dirty();
             }
             InputOutcome::Event(ev) => {
                 let _ = self.sock_buf.push_event(&ev);
             }
             InputOutcome::PasteClipboard => {
-                if let Some(pasted) = read_clipboard_text() {
-                    match apply_paste(&mut self.text_input, self.current_frame.as_ref(), &pasted) {
-                        InputOutcome::Event(ev) => {
-                            let _ = self.sock_buf.push_event(&ev);
-                        }
-                        InputOutcome::Redraw => {
-                            self.dirty_main = true;
-                        }
-                        _ => {}
-                    }
+                if self.paste_inflight {
+                    return;
                 }
+                self.latest_paste_seq = self.latest_paste_seq.wrapping_add(1);
+                let session_gen = self.session_gen;
+                let paste_seq = self.latest_paste_seq;
+                let tx = self.paste_tx.clone();
+                self.paste_inflight = true;
+                thread::spawn(move || {
+                    let text = read_clipboard_text();
+                    let _ = tx.send(PasteResult {
+                        session_gen,
+                        paste_seq,
+                        text,
+                    });
+                });
+            }
+        }
+    }
+
+    fn handle_paste_result(&mut self, result: PasteResult) {
+        if result.paste_seq == self.latest_paste_seq {
+            self.paste_inflight = false;
+        }
+        let is_visible = self.main.is_some() && self.current_frame.as_ref().is_some_and(|f| f.visible);
+        if !should_apply_paste(
+            result.session_gen,
+            self.session_gen,
+            result.paste_seq,
+            self.latest_paste_seq,
+            is_visible,
+        ) {
+            return;
+        }
+        if let Some(pasted) = result.text {
+            match apply_paste(&mut self.text_input, self.current_frame.as_ref(), &pasted) {
+                InputOutcome::Event(ev) => {
+                    let _ = self.sock_buf.push_event(&ev);
+                }
+                InputOutcome::Redraw => {
+                    self.mark_main_dirty();
+                }
+                _ => {}
             }
         }
     }
@@ -472,24 +586,95 @@ impl App {
         }
         let scale = self.scale.max(1);
 
-        if self.dirty_main {
-            let main_ready = self.main.as_ref().is_some_and(|m| m.configured);
-            if main_ready {
-                if let Some((phys_w, phys_h, byte_len)) = checked_shm_dims(PANEL_W, PANEL_H, scale) {
-                    if let Some(main) = self.main.as_mut() {
-                        if main.pool_scale != scale || main.pool.is_none() {
-                            match SlotPool::new(byte_len, &self.shm) {
-                                Ok(pool) => {
-                                    main.pool = Some(pool);
-                                    main.pool_scale = scale;
-                                }
-                                Err(err) => {
-                                    eprintln!("hemorrhagic-ui: failed to allocate main shm pool: {err}");
-                                    self.dirty_main = false;
-                                }
+        if self.main.as_ref().is_some_and(|m| m.pacer.should_render()) {
+            if let Some((phys_w, phys_h, byte_len)) = checked_shm_dims(PANEL_W, PANEL_H, scale) {
+                if let Some(main) = self.main.as_mut() {
+                    if main.pool_scale != scale || main.pool.is_none() {
+                        match SlotPool::new(byte_len, &self.shm) {
+                            Ok(pool) => {
+                                main.pool = Some(pool);
+                                main.pool_scale = scale;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "hemorrhagic-ui: failed to allocate main shm pool: {err}"
+                                );
+                                main.pacer.cancel_commit();
                             }
                         }
-                        if let Some(pool) = main.pool.as_mut() {
+                    }
+                    if let Some(pool) = main.pool.as_mut() {
+                        let stride = (phys_w * 4) as i32;
+                        match pool.create_buffer(
+                            phys_w as i32,
+                            phys_h as i32,
+                            stride,
+                            wl_shm::Format::Argb8888,
+                        ) {
+                            Ok((buffer, canvas)) => {
+                                let hit = self.renderer.render_main(
+                                    frame,
+                                    self.text_input.text(),
+                                    self.text_input.caret_byte(),
+                                    self.hover_row,
+                                    scale,
+                                    &mut self.assets,
+                                    canvas,
+                                );
+                                self.hit_map = Some(hit);
+                                let wl_surface = main.layer.wl_surface();
+                                wl_surface.set_buffer_scale(scale as i32);
+                                if buffer.attach_to(wl_surface).is_ok() {
+                                    wl_surface
+                                        .frame(&self.qh, FrameCallbackData(wl_surface.clone()));
+                                    wl_surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+                                    main.layer.commit();
+                                    main.pacer.begin_commit();
+                                } else {
+                                    main.pacer.cancel_commit();
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("hemorrhagic-ui: failed to create main shm buffer: {err}");
+                                main.pacer.cancel_commit();
+                            }
+                        }
+                    }
+                }
+            } else if let Some(main) = self.main.as_mut() {
+                main.pacer.cancel_commit();
+            }
+        }
+
+        if matches!(frame.popout, UiPopout::None) {
+            self.destroy_popout();
+            return;
+        }
+        if self.popout.as_ref().is_some_and(|p| p.pacer.should_render()) {
+            let mut destroy_now = false;
+            if let Some((phys_w, phys_h, byte_len)) = checked_shm_dims(POPOUT_W, POPOUT_H, scale) {
+                let origin = compute_popout_origin(self.disp_w, self.disp_h);
+                if let Some(pop) = self.popout.as_mut() {
+                    if pop.origin != origin {
+                        pop.layer.set_margin(origin.1, 0, 0, origin.0);
+                        pop.origin = origin;
+                    }
+                    if pop.pool_scale != scale || pop.pool.is_none() {
+                        match SlotPool::new(byte_len, &self.shm) {
+                            Ok(pool) => {
+                                pop.pool = Some(pool);
+                                pop.pool_scale = scale;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "hemorrhagic-ui: failed to allocate popout shm pool: {err}"
+                                );
+                                destroy_now = true;
+                            }
+                        }
+                    }
+                    if !destroy_now {
+                        if let Some(pool) = pop.pool.as_mut() {
                             let stride = (phys_w * 4) as i32;
                             match pool.create_buffer(
                                 phys_w as i32,
@@ -498,115 +683,52 @@ impl App {
                                 wl_shm::Format::Argb8888,
                             ) {
                                 Ok((buffer, canvas)) => {
-                                    let hit = self.renderer.render_main(
-                                        frame,
-                                        self.text_input.text(),
-                                        self.text_input.caret_byte(),
-                                        self.hover_row,
+                                    let ok = self.renderer.render_popout(
+                                        &frame.popout,
+                                        &frame.palette,
                                         scale,
                                         &mut self.assets,
                                         canvas,
                                     );
-                                    self.hit_map = Some(hit);
-                                    let wl_surface = main.layer.wl_surface();
-                                    wl_surface.set_buffer_scale(scale as i32);
-                                    if buffer.attach_to(wl_surface).is_ok() {
-                                        wl_surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
-                                        main.layer.commit();
+                                    if ok {
+                                        let wl_surface = pop.layer.wl_surface();
+                                        wl_surface.set_buffer_scale(scale as i32);
+                                        if buffer.attach_to(wl_surface).is_ok() {
+                                            wl_surface.frame(
+                                                &self.qh,
+                                                FrameCallbackData(wl_surface.clone()),
+                                            );
+                                            wl_surface.damage_buffer(
+                                                0,
+                                                0,
+                                                phys_w as i32,
+                                                phys_h as i32,
+                                            );
+                                            pop.layer.commit();
+                                            pop.pacer.begin_commit();
+                                        } else {
+                                            pop.pacer.cancel_commit();
+                                        }
+                                    } else {
+                                        destroy_now = true;
                                     }
                                 }
                                 Err(err) => {
-                                    eprintln!("hemorrhagic-ui: failed to create main shm buffer: {err}");
-                                }
-                            }
-                            self.dirty_main = false;
-                        }
-                    }
-                } else {
-                    self.dirty_main = false;
-                }
-            }
-        }
-
-        if self.dirty_popout {
-            if matches!(frame.popout, UiPopout::None) {
-                self.destroy_popout();
-                return;
-            }
-            let pop_ready = self.popout.as_ref().is_some_and(|p| p.configured);
-            if pop_ready {
-                let mut destroy_now = false;
-                if let Some((phys_w, phys_h, byte_len)) = checked_shm_dims(POPOUT_W, POPOUT_H, scale)
-                {
-                    let origin = compute_popout_origin(self.disp_w, self.disp_h);
-                    if let Some(pop) = self.popout.as_mut() {
-                        if pop.origin != origin {
-                            pop.layer.set_margin(origin.1, 0, 0, origin.0);
-                            pop.origin = origin;
-                        }
-                        if pop.pool_scale != scale || pop.pool.is_none() {
-                            match SlotPool::new(byte_len, &self.shm) {
-                                Ok(pool) => {
-                                    pop.pool = Some(pool);
-                                    pop.pool_scale = scale;
-                                }
-                                Err(err) => {
-                                    eprintln!("hemorrhagic-ui: failed to allocate popout shm pool: {err}");
+                                    eprintln!(
+                                        "hemorrhagic-ui: failed to create popout shm buffer: {err}"
+                                    );
                                     destroy_now = true;
                                 }
                             }
                         }
-                        if !destroy_now {
-                            if let Some(pool) = pop.pool.as_mut() {
-                                let stride = (phys_w * 4) as i32;
-                                match pool.create_buffer(
-                                    phys_w as i32,
-                                    phys_h as i32,
-                                    stride,
-                                    wl_shm::Format::Argb8888,
-                                ) {
-                                    Ok((buffer, canvas)) => {
-                                        let ok = self.renderer.render_popout(
-                                            &frame.popout,
-                                            &frame.palette,
-                                            scale,
-                                            &mut self.assets,
-                                            canvas,
-                                        );
-                                        if ok {
-                                            let wl_surface = pop.layer.wl_surface();
-                                            wl_surface.set_buffer_scale(scale as i32);
-                                            if buffer.attach_to(wl_surface).is_ok() {
-                                                wl_surface.damage_buffer(
-                                                    0,
-                                                    0,
-                                                    phys_w as i32,
-                                                    phys_h as i32,
-                                                );
-                                                pop.layer.commit();
-                                            }
-                                        } else {
-                                            destroy_now = true;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "hemorrhagic-ui: failed to create popout shm buffer: {err}"
-                                        );
-                                        destroy_now = true;
-                                    }
-                                }
-                            }
-                        }
                     }
-                } else {
-                    destroy_now = true;
                 }
-                self.dirty_popout = false;
-                if destroy_now {
-                    self.destroy_popout();
-                    self.popout_suppressed = true;
-                }
+            } else {
+                destroy_now = true;
+            }
+            if destroy_now {
+                self.destroy_popout();
+                self.popout_suppressed = true;
             }
         }
     }
@@ -652,9 +774,24 @@ impl CompositorHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if let Some(main) = self
+            .main
+            .as_mut()
+            .filter(|m| m.layer.wl_surface() == surface)
+        {
+            main.pacer.on_frame_done();
+            return;
+        }
+        if let Some(pop) = self
+            .popout
+            .as_mut()
+            .filter(|p| p.layer.wl_surface() == surface)
+        {
+            pop.pacer.on_frame_done();
+        }
     }
 
     fn surface_enter(
@@ -669,8 +806,12 @@ impl CompositorHandler for App {
             .as_ref()
             .is_some_and(|m| m.layer.wl_surface() == surface);
         if is_main {
+            let changed_output = self.active_output.as_ref() != Some(output);
             self.active_output = Some(output.clone());
             self.sync_display_metrics(true);
+            if changed_output && self.popout.is_some() {
+                self.ensure_popout_surface();
+            }
         }
     }
 
@@ -693,11 +834,8 @@ impl OutputHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        output: wl_output::WlOutput,
+        _output: wl_output::WlOutput,
     ) {
-        if self.active_output.is_none() {
-            self.active_output = Some(output);
-        }
         self.sync_display_metrics(self.last_sent_display.is_some());
     }
 
@@ -719,8 +857,11 @@ impl OutputHandler for App {
         output: wl_output::WlOutput,
     ) {
         if self.active_output.as_ref() == Some(&output) {
-            self.active_output = self.output_state.outputs().next();
+            self.active_output = None;
             self.sync_display_metrics(self.last_sent_display.is_some());
+            if self.popout.is_some() {
+                self.ensure_popout_surface();
+            }
         }
     }
 }
@@ -746,13 +887,11 @@ impl LayerShellHandler for App {
         _serial: u32,
     ) {
         if let Some(main) = self.main.as_mut().filter(|m| &m.layer == layer) {
-            main.configured = true;
-            self.dirty_main = true;
+            main.pacer.mark_configured();
             return;
         }
         if let Some(pop) = self.popout.as_mut().filter(|p| &p.layer == layer) {
-            pop.configured = true;
-            self.dirty_popout = true;
+            pop.pacer.mark_configured();
         }
     }
 }
@@ -778,7 +917,7 @@ impl SeatHandler for App {
                 None,
                 self.loop_handle.clone(),
                 Box::new(|state, _kbd, event| {
-                    state.handle_key_event(event);
+                    state.handle_key_event(event, true);
                 }),
             );
             match kbd {
@@ -849,7 +988,7 @@ impl KeyboardHandler for App {
         _serial: u32,
         event: KeyEvent,
     ) {
-        self.handle_key_event(event);
+        self.handle_key_event(event, false);
     }
 
     fn repeat_key(
@@ -860,7 +999,7 @@ impl KeyboardHandler for App {
         _serial: u32,
         event: KeyEvent,
     ) {
-        self.handle_key_event(event);
+        self.handle_key_event(event, true);
     }
 
     fn release_key(
@@ -907,14 +1046,14 @@ impl PointerHandler for App {
             match event.kind {
                 PointerEventKind::Leave { .. } => {
                     if self.hover_row.take().is_some() {
-                        self.dirty_main = true;
+                        self.mark_main_dirty();
                     }
                 }
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     let hovered = self.hit_test_row(x, y);
                     if hovered != self.hover_row {
                         self.hover_row = hovered;
-                        self.dirty_main = true;
+                        self.mark_main_dirty();
                     }
                 }
                 PointerEventKind::Press {
@@ -968,6 +1107,7 @@ pub fn run(socket_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut event_loop: EventLoop<'static, App> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
+    let (paste_tx, paste_rx) = channel::channel::<PasteResult>();
 
     let mut app = App {
         registry_state,
@@ -990,14 +1130,16 @@ pub fn run(socket_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         renderer: Renderer::new(),
         assets: AssetCache::new(),
         sock_buf: LineBuffer::new(),
+        paste_tx,
+        session_gen: 0,
+        latest_paste_seq: 0,
+        paste_inflight: false,
         main: None,
         popout: None,
         current_frame: None,
         text_input: TextInput::new(),
         hover_row: None,
         hit_map: None,
-        dirty_main: false,
-        dirty_popout: false,
         popout_suppressed: false,
         should_quit: false,
     };
@@ -1007,6 +1149,11 @@ pub fn run(socket_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     event_queue.roundtrip(&mut app)?;
 
     WaylandSource::new(conn.clone(), event_queue).insert(loop_handle.clone())?;
+    loop_handle.insert_source(paste_rx, |event, _, state: &mut App| {
+        if let ChannelEvent::Msg(result) = event {
+            state.handle_paste_result(result);
+        }
+    })?;
 
     app.send_hello();
     let _ = app.sock_buf.flush_to(&stream);
@@ -1159,5 +1306,77 @@ mod tests {
 
         drop(tx);
         assert!(!reader.read_from(&rx).unwrap());
+    }
+
+    #[test]
+    fn line_buffer_flush_treats_write_zero_as_error() {
+        struct ZeroWriter {
+            first: bool,
+        }
+        impl Write for ZeroWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.first {
+                    self.first = false;
+                    Ok(buf.len().min(3))
+                } else {
+                    Ok(0)
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut buf = LineBuffer::new();
+        assert!(buf.push_line("{\"t\":\"quit\"}"));
+        let orig_len = buf.pending_outbox_len();
+
+        let mut zw = ZeroWriter { first: true };
+        let err = buf.flush_to_writer(&mut zw).expect_err("Ok(0) must return WriteZero");
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(buf.pending_outbox_len(), orig_len - 3);
+    }
+
+    #[test]
+    fn frame_pacer_coalesces_dirty_updates_until_frame_done() {
+        let mut pacer = FramePacer::default();
+        assert!(!pacer.should_render());
+
+        pacer.mark_dirty();
+        assert!(!pacer.should_render(), "must wait for initial configure");
+
+        pacer.mark_configured();
+        assert!(pacer.should_render(), "initial draw after configure runs immediately");
+
+        pacer.begin_commit();
+        assert!(!pacer.should_render());
+
+        // Multiple rapid updates while callback is pending coalesce into one redraw
+        pacer.mark_dirty();
+        pacer.mark_dirty();
+        assert!(!pacer.should_render(), "must wait for wl_surface.frame callback");
+
+        pacer.on_frame_done();
+        assert!(pacer.should_render(), "coalesced redraw runs once frame callback completes");
+
+        pacer.begin_commit();
+        pacer.on_frame_done();
+        assert!(!pacer.should_render(), "clean surface does not redraw");
+
+        // Failed commit does not wedge frame_pending
+        pacer.mark_dirty();
+        pacer.cancel_commit();
+        assert!(!pacer.should_render());
+        pacer.mark_dirty();
+        assert!(pacer.should_render());
+    }
+
+    #[test]
+    fn popout_needs_recreate_detects_output_transitions() {
+        assert!(!popout_needs_recreate::<u32>(None, None));
+        assert!(popout_needs_recreate(None, Some(&1)));
+        assert!(popout_needs_recreate(Some(&1), None));
+        assert!(popout_needs_recreate(Some(&1), Some(&2)));
+        assert!(!popout_needs_recreate(Some(&2), Some(&2)));
     }
 }

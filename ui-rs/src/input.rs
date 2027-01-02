@@ -1,8 +1,15 @@
+use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 
 use crate::proto::{UiEvent, UiFrame};
+
+pub const MAX_PASTE_BYTES: usize = 64 * 1024;
+pub const PASTE_TIMEOUT: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextInput {
@@ -184,12 +191,23 @@ pub fn sync_frame_query(input: &mut TextInput, frame: &UiFrame) -> bool {
     }
 }
 
+pub fn should_apply_paste(
+    paste_session_gen: u64,
+    current_session_gen: u64,
+    paste_seq: u64,
+    latest_paste_seq: u64,
+    is_visible: bool,
+) -> bool {
+    is_visible && paste_session_gen == current_session_gen && paste_seq == latest_paste_seq
+}
+
 pub fn map_key_to_event(
     input: &mut TextInput,
     frame: Option<&UiFrame>,
     keysym: Keysym,
     utf8: Option<&str>,
     mods: Modifiers,
+    is_repeat: bool,
 ) -> InputOutcome {
     let panel_open = frame.is_some_and(|f| f.panel_open);
     let hint_mode = frame.is_some_and(|f| f.hint_mode);
@@ -202,10 +220,18 @@ pub fn map_key_to_event(
     }
 
     if keysym == Keysym::Escape {
-        return InputOutcome::Event(UiEvent::Quit);
+        return if is_repeat {
+            InputOutcome::None
+        } else {
+            InputOutcome::Event(UiEvent::Quit)
+        };
     }
     if keysym == Keysym::Return || keysym == Keysym::KP_Enter {
-        return InputOutcome::Event(UiEvent::Activate { shift, ctrl });
+        return if is_repeat {
+            InputOutcome::None
+        } else {
+            InputOutcome::Event(UiEvent::Activate { shift, ctrl })
+        };
     }
 
     if !ctrl {
@@ -252,7 +278,11 @@ pub fn map_key_to_event(
             }
             Keysym::Right => {
                 if !shift && (right_accepts || (input.is_empty() && panel_open)) {
-                    return InputOutcome::Event(UiEvent::DrillIn);
+                    return if is_repeat {
+                        InputOutcome::None
+                    } else {
+                        InputOutcome::Event(UiEvent::DrillIn)
+                    };
                 }
                 return if input.move_right() {
                     InputOutcome::Redraw
@@ -262,7 +292,11 @@ pub fn map_key_to_event(
             }
             Keysym::Left => {
                 if !shift && input.is_empty() && panel_open {
-                    return InputOutcome::Event(UiEvent::StepUp);
+                    return if is_repeat {
+                        InputOutcome::None
+                    } else {
+                        InputOutcome::Event(UiEvent::StepUp)
+                    };
                 }
                 return if input.move_left() {
                     InputOutcome::Redraw
@@ -272,9 +306,16 @@ pub fn map_key_to_event(
             }
             Keysym::BackSpace => {
                 if input.is_empty() && panel_open {
-                    return InputOutcome::Event(UiEvent::BackspaceEmpty);
+                    return if is_repeat {
+                        InputOutcome::None
+                    } else {
+                        InputOutcome::Event(UiEvent::BackspaceEmpty)
+                    };
                 }
                 if hint_mode {
+                    if is_repeat {
+                        return InputOutcome::None;
+                    }
                     return match input.with_backspace() {
                         Some(value) => InputOutcome::Event(UiEvent::Query { value }),
                         None => InputOutcome::None,
@@ -290,6 +331,9 @@ pub fn map_key_to_event(
             }
             Keysym::Delete => {
                 if hint_mode {
+                    if is_repeat {
+                        return InputOutcome::None;
+                    }
                     return match input.with_delete() {
                         Some(value) => InputOutcome::Event(UiEvent::Query { value }),
                         None => InputOutcome::None,
@@ -307,6 +351,9 @@ pub fn map_key_to_event(
         }
 
         if let Some(txt) = printable_text(utf8, keysym) {
+            if hint_mode && is_repeat {
+                return InputOutcome::None;
+            }
             let value = if hint_mode {
                 input.with_inserted(&txt)
             } else {
@@ -322,6 +369,9 @@ pub fn map_key_to_event(
     // Ctrl shortcuts (preserving legacy Ctrl+v scope / Ctrl+Shift+v paste swap)
     if keysym == Keysym::BackSpace {
         if hint_mode {
+            if is_repeat {
+                return InputOutcome::None;
+            }
             return match input.with_word_deleted_backward() {
                 Some(value) => InputOutcome::Event(UiEvent::Query { value }),
                 None => InputOutcome::None,
@@ -339,6 +389,20 @@ pub fn map_key_to_event(
     let Some(ch) = ascii_lower_keysym(keysym) else {
         return InputOutcome::None;
     };
+
+    if is_repeat {
+        return match ch {
+            b'j' if !shift => InputOutcome::Event(UiEvent::Move {
+                delta: 1,
+                wrap: true,
+            }),
+            b'k' if !shift => InputOutcome::Event(UiEvent::Move {
+                delta: -1,
+                wrap: true,
+            }),
+            _ => InputOutcome::None,
+        };
+    }
 
     let scope = |name: &str| {
         InputOutcome::Event(UiEvent::SetScope {
@@ -400,18 +464,96 @@ pub fn apply_paste(input: &mut TextInput, frame: Option<&UiFrame>, pasted: &str)
     InputOutcome::Event(UiEvent::Query { value })
 }
 
-pub fn read_clipboard_text() -> Option<String> {
-    let output = Command::new("wl-paste")
-        .arg("-n")
+/// Reads at most `max_bytes` from `reader`, returning valid UTF-8 (trimming only a
+/// split trailing codepoint on truncation and rejecting binary/non-UTF-8 content).
+pub fn read_capped_utf8<R: Read>(reader: R, max_bytes: usize) -> Option<(String, bool)> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    let text = match std::str::from_utf8(&buf) {
+        Ok(s) => s.to_owned(),
+        Err(err) if truncated && err.error_len().is_none() => {
+            std::str::from_utf8(&buf[..err.valid_up_to()])
+                .ok()?
+                .to_owned()
+        }
+        Err(_) => return None,
+    };
+    Some((text, truncated))
+}
+
+/// Runs a clipboard helper command off the main loop with a stdout byte cap and hard timeout,
+/// killing and reaping the child process if it stalls or overflows `max_bytes`.
+pub fn run_capped_command_with_timeout(
+    cmd: &mut Command,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        return None;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::sync_channel::<Option<(String, bool)>>(1);
+    thread::spawn(move || {
+        let _ = tx.send(read_capped_utf8(stdout, max_bytes));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut reader_result: Option<Option<(String, bool)>> = None;
+    loop {
+        if reader_result.is_none() {
+            if let Ok(res) = rx.try_recv() {
+                let truncated = res.as_ref().is_some_and(|(_, t)| *t);
+                reader_result = Some(res);
+                if truncated {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return reader_result.flatten().map(|(text, _)| text);
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if reader_result.is_none() {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    reader_result = rx.recv_timeout(rem.min(Duration::from_millis(50))).ok();
+                }
+                if !status.success() {
+                    return None;
+                }
+                return reader_result.flatten().map(|(text, _)| text);
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    String::from_utf8(output.stdout).ok()
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(["-n", "--type", "text"]);
+    run_capped_command_with_timeout(&mut cmd, MAX_PASTE_BYTES, PASTE_TIMEOUT)
 }
 
 fn sanitize_paste(raw: &str) -> String {
@@ -542,6 +684,16 @@ mod tests {
         Keysym::from(ch as u32)
     }
 
+    fn map_press(
+        input: &mut TextInput,
+        frame: Option<&UiFrame>,
+        keysym: Keysym,
+        utf8: Option<&str>,
+        mods: Modifiers,
+    ) -> InputOutcome {
+        map_key_to_event(input, frame, keysym, utf8, mods, false)
+    }
+
     #[test]
     fn utf8_text_input_caret_editing_and_word_delete() {
         let mut input = TextInput::new();
@@ -550,7 +702,7 @@ mod tests {
 
         let f = frame(true, false, false, "", false);
         assert_eq!(
-            map_key_to_event(
+            map_press(
                 &mut input,
                 Some(&f),
                 Keysym::from(0x0100_00e9),
@@ -565,7 +717,7 @@ mod tests {
         assert_eq!(input.caret_byte(), "é".len());
 
         assert_eq!(
-            map_key_to_event(
+            map_press(
                 &mut input,
                 Some(&f),
                 Keysym::from(0x0101_f680),
@@ -579,13 +731,13 @@ mod tests {
         assert_eq!(input.caret_byte(), "é🚀".len());
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::Left, None, no_mods()),
+            map_press(&mut input, Some(&f), Keysym::Left, None, no_mods()),
             InputOutcome::Redraw
         );
         assert_eq!(input.caret_byte(), "é".len());
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), key('中'), Some("中"), no_mods()),
+            map_press(&mut input, Some(&f), key('中'), Some("中"), no_mods()),
             InputOutcome::Event(UiEvent::Query {
                 value: "é中🚀".to_string()
             })
@@ -593,23 +745,23 @@ mod tests {
         assert_eq!(input.caret_byte(), "é中".len());
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::Home, None, no_mods()),
+            map_press(&mut input, Some(&f), Keysym::Home, None, no_mods()),
             InputOutcome::Redraw
         );
         assert_eq!(input.caret_byte(), 0);
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::Delete, None, no_mods()),
+            map_press(&mut input, Some(&f), Keysym::Delete, None, no_mods()),
             InputOutcome::Event(UiEvent::Query {
                 value: "中🚀".to_string()
             })
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::End, None, no_mods()),
+            map_press(&mut input, Some(&f), Keysym::End, None, no_mods()),
             InputOutcome::Redraw
         );
         assert_eq!(input.caret_byte(), "中🚀".len());
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::BackSpace, None, no_mods()),
+            map_press(&mut input, Some(&f), Keysym::BackSpace, None, no_mods()),
             InputOutcome::Event(UiEvent::Query {
                 value: "中".to_string()
             })
@@ -620,7 +772,7 @@ mod tests {
             input.move_left();
         }
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::BackSpace, None, ctrl()),
+            map_press(&mut input, Some(&f), Keysym::BackSpace, None, ctrl()),
             InputOutcome::Event(UiEvent::Query {
                 value: "hello   world".to_string()
             })
@@ -629,12 +781,12 @@ mod tests {
 
         input.move_home();
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::Left, None, no_mods()),
+            map_press(&mut input, Some(&f), Keysym::Left, None, no_mods()),
             InputOutcome::None
         );
         input.move_end();
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::Right, None, no_mods()),
+            map_press(&mut input, Some(&f), Keysym::Right, None, no_mods()),
             InputOutcome::None
         );
     }
@@ -647,7 +799,7 @@ mod tests {
         let f = frame(true, false, false, "ab", false);
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), key('v'), None, ctrl()),
+            map_press(&mut input, Some(&f), key('v'), None, ctrl()),
             InputOutcome::Event(UiEvent::SetScope {
                 scope: "clipboard".to_string(),
                 toggle: true,
@@ -656,11 +808,11 @@ mod tests {
         assert_eq!(input.text(), "ab");
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), key('V'), None, ctrl_shift()),
+            map_press(&mut input, Some(&f), key('V'), None, ctrl_shift()),
             InputOutcome::PasteClipboard
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), key('v'), None, ctrl_shift()),
+            map_press(&mut input, Some(&f), key('v'), None, ctrl_shift()),
             InputOutcome::PasteClipboard
         );
 
@@ -932,41 +1084,41 @@ mod tests {
 
         for (ks, mods, expected) in cases {
             assert_eq!(
-                map_key_to_event(&mut input, Some(&open), ks, None, mods),
+                map_press(&mut input, Some(&open), ks, None, mods),
                 InputOutcome::Event(expected),
                 "keysym={ks:?} mods={mods:?}"
             );
         }
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&open), Keysym::BackSpace, None, no_mods()),
+            map_press(&mut input, Some(&open), Keysym::BackSpace, None, no_mods()),
             InputOutcome::Event(UiEvent::BackspaceEmpty)
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&open), Keysym::Right, None, no_mods()),
+            map_press(&mut input, Some(&open), Keysym::Right, None, no_mods()),
             InputOutcome::Event(UiEvent::DrillIn)
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&open), Keysym::Left, None, no_mods()),
+            map_press(&mut input, Some(&open), Keysym::Left, None, no_mods()),
             InputOutcome::Event(UiEvent::StepUp)
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&closed), Keysym::BackSpace, None, no_mods()),
+            map_press(&mut input, Some(&closed), Keysym::BackSpace, None, no_mods()),
             InputOutcome::None
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&closed), Keysym::Right, None, no_mods()),
+            map_press(&mut input, Some(&closed), Keysym::Right, None, no_mods()),
             InputOutcome::None
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&closed), Keysym::Left, None, no_mods()),
+            map_press(&mut input, Some(&closed), Keysym::Left, None, no_mods()),
             InputOutcome::None
         );
 
         input.replace_all("ec");
         let shell_accept = frame(true, false, true, "ec", false);
         assert_eq!(
-            map_key_to_event(&mut input, Some(&shell_accept), Keysym::Right, None, no_mods()),
+            map_press(&mut input, Some(&shell_accept), Keysym::Right, None, no_mods()),
             InputOutcome::Event(UiEvent::DrillIn)
         );
         assert_eq!(input.text(), "ec");
@@ -974,7 +1126,7 @@ mod tests {
         input.move_home();
         let shell_no_accept = frame(true, false, false, "ec", false);
         assert_eq!(
-            map_key_to_event(
+            map_press(
                 &mut input,
                 Some(&shell_no_accept),
                 Keysym::Right,
@@ -993,7 +1145,7 @@ mod tests {
         let hinted = frame(true, true, false, "foo", false);
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&hinted), key('a'), Some("a"), no_mods()),
+            map_press(&mut input, Some(&hinted), key('a'), Some("a"), no_mods()),
             InputOutcome::Event(UiEvent::Query {
                 value: "fooa".to_string(),
             })
@@ -1001,7 +1153,7 @@ mod tests {
         assert_eq!(input.text(), "foo");
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&hinted), key(':'), Some(":"), shift()),
+            map_press(&mut input, Some(&hinted), key(':'), Some(":"), shift()),
             InputOutcome::Event(UiEvent::Query {
                 value: "foo:".to_string(),
             })
@@ -1009,7 +1161,7 @@ mod tests {
         assert_eq!(input.text(), "foo");
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&hinted), Keysym::BackSpace, None, no_mods()),
+            map_press(&mut input, Some(&hinted), Keysym::BackSpace, None, no_mods()),
             InputOutcome::Event(UiEvent::Query {
                 value: "fo".to_string(),
             })
@@ -1059,21 +1211,209 @@ mod tests {
         };
 
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), key('a'), Some("a"), alt),
+            map_press(&mut input, Some(&f), key('a'), Some("a"), alt),
             InputOutcome::None
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), key('a'), Some("a"), logo),
+            map_press(&mut input, Some(&f), key('a'), Some("a"), logo),
             InputOutcome::None
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), key('z'), Some("\x01"), no_mods()),
+            map_press(&mut input, Some(&f), key('z'), Some("\x01"), no_mods()),
             InputOutcome::None
         );
         assert_eq!(
-            map_key_to_event(&mut input, Some(&f), Keysym::from(0xffe1), None, shift()),
+            map_press(&mut input, Some(&f), Keysym::from(0xffe1), None, shift()),
             InputOutcome::None
         );
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn key_repeat_allows_nav_and_editing_but_blocks_actions_toggles_and_hints() {
+        let mut input = TextInput::new();
+        let open = frame(true, false, false, "", false);
+
+        // Repeatable navigation
+        for (ks, mods, expected) in [
+            (Keysym::Down, no_mods(), UiEvent::Move { delta: 1, wrap: true }),
+            (Keysym::Up, no_mods(), UiEvent::Move { delta: -1, wrap: true }),
+            (Keysym::Page_Down, no_mods(), UiEvent::Move { delta: 6, wrap: false }),
+            (Keysym::Page_Up, no_mods(), UiEvent::Move { delta: -6, wrap: false }),
+            (Keysym::Tab, no_mods(), UiEvent::Move { delta: 1, wrap: true }),
+            (Keysym::Tab, shift(), UiEvent::Move { delta: -1, wrap: true }),
+            (Keysym::ISO_Left_Tab, shift(), UiEvent::Move { delta: -1, wrap: true }),
+            (key('j'), ctrl(), UiEvent::Move { delta: 1, wrap: true }),
+            (key('k'), ctrl(), UiEvent::Move { delta: -1, wrap: true }),
+        ] {
+            assert_eq!(
+                map_key_to_event(&mut input, Some(&open), ks, None, mods, true),
+                InputOutcome::Event(expected),
+                "expected repeat allowed for keysym={ks:?} mods={mods:?}"
+            );
+        }
+
+        // Empty-bar Backspace/Left/Right actions must NOT repeat
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::BackSpace, None, no_mods(), true),
+            InputOutcome::None
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::Right, None, no_mods(), true),
+            InputOutcome::None
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::Left, None, no_mods(), true),
+            InputOutcome::None
+        );
+
+        // Non-repeatable actions & toggles must be ignored on repeat
+        for (ks, mods) in [
+            (Keysym::Escape, no_mods()),
+            (Keysym::Return, no_mods()),
+            (Keysym::KP_Enter, no_mods()),
+            (key('1'), ctrl()),
+            (key('w'), ctrl()),
+            (key('t'), ctrl()),
+            (key('f'), ctrl()),
+            (key('b'), ctrl()),
+            (key('d'), ctrl()),
+            (key('m'), ctrl()),
+            (key(';'), ctrl()),
+            (key('v'), ctrl()),
+            (key('V'), ctrl_shift()),
+            (key('p'), ctrl()),
+            (key('P'), ctrl_shift()),
+            (key('.'), ctrl()),
+            (key('s'), ctrl()),
+            (key('i'), ctrl()),
+            (key('l'), ctrl()),
+            (key('h'), ctrl()),
+            (key('u'), ctrl()),
+            (key('x'), ctrl()),
+            (key('e'), ctrl()),
+            (key('o'), ctrl()),
+            (key('c'), ctrl()),
+            (key('y'), ctrl()),
+            (key('r'), ctrl()),
+        ] {
+            assert_eq!(
+                map_key_to_event(&mut input, Some(&open), ks, None, mods, true),
+                InputOutcome::None,
+                "expected repeat blocked for keysym={ks:?} mods={mods:?}"
+            );
+        }
+
+        // Repeatable caret movement and text editing
+        input.replace_all("ab cd");
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::Left, None, no_mods(), true),
+            InputOutcome::Redraw
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::Right, None, no_mods(), true),
+            InputOutcome::Redraw
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::Home, None, no_mods(), true),
+            InputOutcome::Redraw
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::End, None, no_mods(), true),
+            InputOutcome::Redraw
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), key('x'), Some("x"), no_mods(), true),
+            InputOutcome::Event(UiEvent::Query {
+                value: "ab cdx".to_string(),
+            })
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::BackSpace, None, no_mods(), true),
+            InputOutcome::Event(UiEvent::Query {
+                value: "ab cd".to_string(),
+            })
+        );
+        input.move_home();
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::Delete, None, no_mods(), true),
+            InputOutcome::Event(UiEvent::Query {
+                value: "b cd".to_string(),
+            })
+        );
+        input.move_end();
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&open), Keysym::BackSpace, None, ctrl(), true),
+            InputOutcome::Event(UiEvent::Query {
+                value: "b ".to_string(),
+            })
+        );
+
+        // Shell completion accept (right_accepts) must NOT repeat
+        input.replace_all("ec");
+        let shell_accept = frame(true, false, true, "ec", false);
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&shell_accept), Keysym::Right, None, no_mods(), true),
+            InputOutcome::None
+        );
+
+        // Hint mode homerow keys and edits must NOT repeat
+        let hinted = frame(true, true, false, "ec", false);
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&hinted), key('a'), Some("a"), no_mods(), true),
+            InputOutcome::None
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&hinted), Keysym::BackSpace, None, no_mods(), true),
+            InputOutcome::None
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&hinted), Keysym::Delete, None, no_mods(), true),
+            InputOutcome::None
+        );
+        assert_eq!(
+            map_key_to_event(&mut input, Some(&hinted), Keysym::BackSpace, None, ctrl(), true),
+            InputOutcome::None
+        );
+    }
+
+    #[test]
+    fn capped_utf8_reader_and_command_timeout_and_stale_paste_guard() {
+        // Under cap returns full text, truncated = false
+        let (txt, trunc) = read_capped_utf8("café".as_bytes(), 16).unwrap();
+        assert_eq!(txt, "café");
+        assert!(!trunc);
+
+        // Truncating mid-UTF-8 codepoint trims only the split tail
+        let (txt, trunc) = read_capped_utf8("aé".as_bytes(), 2).unwrap();
+        assert_eq!(txt, "a");
+        assert!(trunc);
+
+        // Invalid binary data is rejected cleanly without panicking
+        assert!(read_capped_utf8([0xffu8, 0xfe, 0x00, 0x01].as_slice(), 16).is_none());
+
+        // Capped command returns bounded prefix even on huge output
+        let mut big = Command::new("sh");
+        big.args(["-c", "printf 'abcdefghij'"]);
+        assert_eq!(
+            run_capped_command_with_timeout(&mut big, 4, Duration::from_secs(1)),
+            Some("abcd".to_string())
+        );
+
+        // Stalled command times out cleanly without hanging
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 5; printf 'late'"]);
+        let started = Instant::now();
+        assert_eq!(
+            run_capped_command_with_timeout(&mut slow, 64, Duration::from_millis(80)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Stale paste guard rejects pastes across hide/reopen, superseded seqs, or while hidden
+        assert!(should_apply_paste(3, 3, 7, 7, true));
+        assert!(!should_apply_paste(2, 3, 7, 7, true));
+        assert!(!should_apply_paste(3, 3, 6, 7, true));
+        assert!(!should_apply_paste(3, 3, 7, 7, false));
     }
 }
