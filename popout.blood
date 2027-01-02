@@ -73,60 +73,95 @@ pub struct PreviewRes {
     pub want_key: str
     pub title: str
     pub dims: str
-    pub img: Option<DecodedPreview>
-    pub lines: Vec<str>
+    pub img: Option<DecodedPreview> = .None
+    pub cache_path: str = ""
+    pub img_w: u64 = 0u64
+    pub img_h: u64 = 0u64
+    pub orig_w: u64 = 0u64
+    pub orig_h: u64 = 0u64
+    pub lines: Vec<str> = []
+}
+
+priv fn make_cached_image_res(req: PreviewReq, dims: str, move dec: DecodedPreview, meta: u64) -> PreviewRes needs { std.sys.Fs } {
+    let img_w = dec.w
+    let img_h = dec.h
+    let orig_w = dec.orig_w
+    let orig_h = dec.orig_h
+    save_thumb_cache(req.home, req.cpath, dec, meta)
+    let cache_path = if !req.home.is_empty() && !req.cpath.is_empty()
+        && (peek_thumb_cache(req.cpath, req.max_w, req.max_h) is .Some(_)) {
+        req.cpath.clone()
+    } else {
+        ""
+    }
+    PreviewRes {
+        gen: req.gen
+        want_key: req.want_key.clone()
+        title: req.title.clone()
+        dims: dims.clone()
+        img: .Some(move dec)
+        cache_path
+        img_w
+        img_h
+        orig_w
+        orig_h
+        lines: []
+    }
+}
+
+priv fn empty_preview_res(req: PreviewReq, dims: str) -> PreviewRes {
+    PreviewRes {
+        gen: req.gen
+        want_key: req.want_key.clone()
+        title: req.title.clone()
+        dims: dims.clone()
+    }
 }
 
 priv fn run_preview_job(req: PreviewReq, mpd_port: u16, mpd_pass: str) -> PreviewRes needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
     match req.kind {
         .Image => {
             if decode_image_preview(req.path, req.max_w, req.max_h) is .Some(dec) {
-                save_thumb_cache(req.home, req.cpath, dec, 0u64)
-                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .Some(move dec), lines: [] }
+                return make_cached_image_res(req, "", move dec, 0u64)
             }
-            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+            empty_preview_res(req, "")
         }
         .Video => {
             if decode_video_preview(req.path, req.max_w, req.max_h) is .Some(dec) {
-                save_thumb_cache(req.home, req.cpath, dec, 0u64)
-                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "video", img: .Some(move dec), lines: [] }
+                return make_cached_image_res(req, "video", move dec, 0u64)
             }
-            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+            empty_preview_res(req, "")
         }
         .Pdf => {
             if decode_pdf_preview(req.path, req.max_w, req.max_h) is .Some((dec, pages)) {
-                save_thumb_cache(req.home, req.cpath, dec, pages)
                 let dims = if pages == 1u64 { "1 page" } else if pages > 1u64 { "${pages} pages" } else { "PDF" }
-                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .Some(move dec), lines: [] }
+                return make_cached_image_res(req, dims, move dec, pages)
             }
-            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+            empty_preview_res(req, "")
         }
         .Epub => {
             let (cov_opt, meta_lines, ch) = decode_epub_preview(req.path, req.max_w, req.max_h)
             let dims = if ch > 0u64 { "${ch} ch" } else { "EPUB" }
             if cov_opt is .Some(dec) {
-                save_thumb_cache(req.home, req.cpath, dec, ch)
-                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .Some(move dec), lines: [] }
+                return make_cached_image_res(req, dims, move dec, ch)
             }
-            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .None, lines: move meta_lines }
+            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, lines: move meta_lines }
         }
         .Audio => {
             if decode_audio_art_preview(req.path, req.max_w, req.max_h) is .Some(dec) {
-                save_thumb_cache(req.home, req.cpath, dec, 0u64)
-                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "cover", img: .Some(move dec), lines: [] }
+                return make_cached_image_res(req, "cover", move dec, 0u64)
             }
             if read_audio_meta_lines(req.path) is .Some((lines, dims)) {
-                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .None, lines: move lines }
+                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, lines: move lines }
             }
-            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+            empty_preview_res(req, "")
         }
         .MusicArt => {
             let dims = if !req.sub.is_empty() { truncate_text(req.sub, 20u64) } else { "album art" }
             if decode_mpd_art_preview(req.path, mpd_port, mpd_pass, req.max_w, req.max_h) is .Some(dec) {
-                save_thumb_cache(req.home, req.cpath, dec, 0u64)
-                return PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims, img: .Some(move dec), lines: [] }
+                return make_cached_image_res(req, dims, move dec, 0u64)
             }
-            PreviewRes { gen: req.gen, want_key: req.want_key.clone(), title: req.title.clone(), dims: "", img: .None, lines: [] }
+            empty_preview_res(req, "")
         }
     }
 }
@@ -281,7 +316,7 @@ priv fn pump_popout_events(sh: ui.Window) needs { ui.WindowHost } {
     let _ = sh.poll(0u64, mut into)
 }
 
-priv fn compute_popout_origin(disp_w: f32, disp_h: f32) -> (i32, i32) {
+pub fn compute_popout_origin(disp_w: f32, disp_h: f32) -> (i32, i32) {
     let card_half_w = (PANEL_W / 2.0) - SHADOW_X
     let main_card_right = (disp_w / 2.0) + card_half_w
     let main_card_left = (disp_w / 2.0) - card_half_w
@@ -545,11 +580,7 @@ priv enum PopTarget {
     Archive { path: str, title: str }
 }
 
-priv fn selected_popout_target(s: AppState) -> PopTarget {
-    if !s.visible || !is_panel_open(s) || s.selected >= s.results.len() {
-        return .None
-    }
-    let sel = s.results[s.selected]
+priv fn entry_popout_target(sel: Entry) -> PopTarget {
     if sel.kind is .Clipboard {
         if sel.value.starts_with("img:") {
             if sel.extra.is_empty() { return .None }
@@ -605,21 +636,41 @@ priv fn selected_popout_target(s: AppState) -> PopTarget {
     .None
 }
 
-// Debounces uncached subprocess previews (PDF, video, EPUB, etc.) by 55ms so fast
+priv fn selected_popout_target(s: AppState) -> PopTarget {
+    if !s.visible || !is_panel_open(s) || s.selected >= s.results.len() {
+        return .None
+    }
+    entry_popout_target(s.results[s.selected])
+}
+
+priv fn step_debounce(pending_key: str, pending_ns: u64, want_key: str) -> (bool, str, u64) {
+    let now = std.perf.now_ns()
+    if pending_key != want_key {
+        return (false, want_key.clone(), now)
+    }
+    if now >= pending_ns && (now - pending_ns) >= POPOUT_DEBOUNCE_NS {
+        return (true, "", 0u64)
+    }
+    (false, pending_key.clone(), pending_ns)
+}
+
+// Debounces uncached subprocess previews (PDF, video, EPUB, etc.) by 35ms so fast
 // keyboard scrolling stays locked at 60 FPS with zero stutter; cached hits skip debounce.
 priv fn debounce_ready(mut pop: ImagePopout, want_key: str) -> bool {
-    let now = std.perf.now_ns()
-    if pop.pending_key != want_key {
-        pop.pending_key = want_key.clone()
-        pop.pending_ns = now
-        return false
+    let (ready, nk, nns) = step_debounce(pop.pending_key, pop.pending_ns, want_key)
+    pop.pending_key = move nk
+    pop.pending_ns = nns
+    ready
+}
+
+priv fn format_image_dims(dims_override: str, img_w: u64, img_h: u64, orig_w: u64, orig_h: u64) -> str {
+    if !dims_override.is_empty() {
+        dims_override.clone()
+    } else if orig_w > 0u64 && orig_h > 0u64 {
+        "${orig_w}×${orig_h}"
+    } else {
+        "${img_w}×${img_h}"
     }
-    if now >= pop.pending_ns && (now - pop.pending_ns) >= POPOUT_DEBOUNCE_NS {
-        pop.pending_key = ""
-        pop.pending_ns = 0u64
-        return true
-    }
-    false
 }
 
 priv fn present_popout_unchanged(mut pop: ImagePopout, pal: Palette) needs { ui.WindowHost } {
@@ -661,13 +712,7 @@ priv fn show_popout_image(mut pop: ImagePopout, main_sh: ui.Window, pal: Palette
     pop.view.disp_w = dec.w.to_f32()
     pop.view.disp_h = dec.h.to_f32()
     pop.view.title = title.clone()
-    pop.view.dims = if !dims_override.is_empty() {
-        dims_override.clone()
-    } else if dec.orig_w > 0u64 && dec.orig_h > 0u64 {
-        "${dec.orig_w}×${dec.orig_h}"
-    } else {
-        "${dec.w}×${dec.h}"
-    }
+    pop.view.dims = format_image_dims(dims_override, dec.w, dec.h, dec.orig_w, dec.orig_h)
     pop.key = want_key.clone()
 
     if !pop.visible {
@@ -999,6 +1044,278 @@ pub fn sync_image_popout(
     }
 }
 
+// ── Headless `UiPopout` Controller (HTM1 disk-cache backed, zero Blood UI) ──
+
+pub struct HeadlessPopout {
+    pub key: str = ""
+    pub pending_key: str = ""
+    pub pending_ns: u64 = 0u64
+    pub inflight_key: str = ""
+    pub current: UiPopout = .None
+}
+
+pub fn make_headless_popout() -> HeadlessPopout {
+    HeadlessPopout {}
+}
+
+pub fn clear_headless_popout(mut pop: HeadlessPopout) {
+    pop.key = ""
+    pop.pending_key = ""
+    pop.pending_ns = 0u64
+    pop.inflight_key = ""
+    pop.current = .None
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn clone_ui_popout(p: UiPopout) -> UiPopout {
+    match p {
+        .None => .None
+        .Image { path, w, h, title, dims } => .Image {
+            path: path.clone()
+            w
+            h
+            title: title.clone()
+            dims: dims.clone()
+        }
+        .Text { lines, title, dims } => .Text {
+            lines: clone_str_vec(lines)
+            title: title.clone()
+            dims: dims.clone()
+        }
+    }
+}
+
+priv fn ui_popout_eq(a: UiPopout, b: UiPopout) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (
+            .Image { path: p1, w: w1, h: h1, title: t1, dims: d1 },
+            .Image { path: p2, w: w2, h: h2, title: t2, dims: d2 },
+        ) => p1 == p2 && w1 == w2 && h1 == h2 && t1 == t2 && d1 == d2
+        (
+            .Text { lines: l1, title: t1, dims: d1 },
+            .Text { lines: l2, title: t2, dims: d2 },
+        ) => {
+            if t1 != t2 || d1 != d2 || l1.len() != l2.len() { return false }
+            for i in 0..l1.len() {
+                if l1[i] != l2[i] { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn apply_headless_popout(mut pop: HeadlessPopout, next: UiPopout, key: str) -> (UiPopout, bool) {
+    let changed = !ui_popout_eq(pop.current, next)
+    pop.key = key.clone()
+    pop.current = clone_ui_popout(next)
+    (clone_ui_popout(next), changed)
+}
+
+priv fn wrap_headless_text(mut pop: HeadlessPopout, body: str, key: str, title: str) -> (UiPopout, bool) {
+    let (lines, total_lines, total_chars) = wrap_preview_text(body, POPOUT_TEXT_COLS, POPOUT_TEXT_MAX_LINES)
+    if lines.len() == 0u64 {
+        return apply_headless_popout(mut pop, .None, key)
+    }
+    let dims = if total_lines > 1u64 { "${total_lines}L · ${total_chars}c" } else { "${total_chars}c" }
+    apply_headless_popout(mut pop, .Text { lines: move lines, title: title.clone(), dims }, key)
+}
+
+priv fn sync_headless_image_target(
+    mut pop: HeadlessPopout,
+    req_ch: std.sync.Channel<PreviewReq>,
+    latest_gen: std.sync.Atomic<u64>,
+    home: str,
+    cache_kind: str,
+    job_kind: PreviewJobKind,
+    cur_key: str,
+    src_path: str,
+    title: str,
+    sub: str,
+) -> (UiPopout, bool) needs { std.sys.Fs } {
+    if cur_key == pop.key {
+        return (clone_ui_popout(pop.current), false)
+    }
+    let cpath = thumb_cache_path(home, cache_kind, src_path)
+    if peek_thumb_cache(cpath, POPOUT_IMG_MAX_W, POPOUT_IMG_MAX_H) is .Some((w, h, orig_w, orig_h, meta)) {
+        let _ = latest_gen.fetch_add(1u64, .AcqRel)
+        pop.pending_key = ""
+        pop.pending_ns = 0u64
+        pop.inflight_key = ""
+        let dims = match job_kind {
+            .Image => format_image_dims("", w, h, orig_w, orig_h)
+            .Video => "video"
+            .Pdf => if meta == 1u64 { "1 page" } else if meta > 1u64 { "${meta} pages" } else { "PDF" }
+            .Epub => if meta > 0u64 { "${meta} ch" } else { "EPUB" }
+            .Audio => "cover"
+            .MusicArt => if !sub.is_empty() { truncate_text(sub, 20u64) } else { "album art" }
+        }
+        return apply_headless_popout(mut pop, .Image { path: cpath, w, h, title: title.clone(), dims }, cur_key)
+    }
+    if cur_key == pop.inflight_key {
+        return (clone_ui_popout(pop.current), false)
+    }
+    let (ready, nk, nns) = step_debounce(pop.pending_key, pop.pending_ns, cur_key)
+    pop.pending_key = move nk
+    pop.pending_ns = nns
+    if !ready {
+        return (clone_ui_popout(pop.current), false)
+    }
+    let gen = latest_gen.fetch_add(1u64, .AcqRel) + 1u64
+    pop.inflight_key = cur_key.clone()
+    let _ = req_ch.try_send(PreviewReq {
+        gen
+        kind: job_kind
+        want_key: cur_key.clone()
+        path: src_path.clone()
+        title: title.clone()
+        sub: sub.clone()
+        home: home.clone()
+        cpath
+        max_w: POPOUT_IMG_MAX_W
+        max_h: POPOUT_IMG_MAX_H
+    })
+    (clone_ui_popout(pop.current), false)
+}
+
+pub fn sync_headless_popout(
+    mut pop: HeadlessPopout,
+    req_ch: std.sync.Channel<PreviewReq>,
+    res_ch: std.sync.Channel<PreviewRes>,
+    latest_gen: std.sync.Atomic<u64>,
+    sel_opt: Option<Entry>,
+    home: str,
+) -> (UiPopout, bool) needs { std.sys.Process, std.sys.Fs } {
+    let target: PopTarget = if sel_opt is .Some(sel) {
+        entry_popout_target(sel)
+    } else {
+        PopTarget.None
+    }
+    let cur_key = pop_target_key(target)
+
+    // Drain any completed async decode results from the background worker without blocking.
+    let ready: Option<PreviewRes> = .None
+    loop {
+        match res_ch.try_recv() {
+            .Ok(res) => {
+                if !cur_key.is_empty() && res.want_key == cur_key {
+                    ready = .Some(move res)
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    if ready is .Some(res) {
+        pop.inflight_key = ""
+        pop.pending_key = ""
+        pop.pending_ns = 0u64
+        if !res.cache_path.is_empty() && res.img_w > 0u64 && res.img_h > 0u64 {
+            let dims = format_image_dims(res.dims, res.img_w, res.img_h, res.orig_w, res.orig_h)
+            return apply_headless_popout(
+                mut pop,
+                .Image { path: res.cache_path, w: res.img_w, h: res.img_h, title: res.title, dims },
+                res.want_key,
+            )
+        } else if res.lines.len() > 0u64 {
+            return apply_headless_popout(
+                mut pop,
+                .Text { lines: move res.lines, title: res.title, dims: res.dims },
+                res.want_key,
+            )
+        } else {
+            return apply_headless_popout(mut pop, .None, res.want_key)
+        }
+    }
+
+    match target {
+        .None => {
+            if !(pop.current is .None) || !pop.key.is_empty() || !pop.inflight_key.is_empty() || !pop.pending_key.is_empty() {
+                let _ = latest_gen.fetch_add(1u64, .AcqRel)
+                let was_visible = !(pop.current is .None)
+                clear_headless_popout(mut pop)
+                return (.None, was_visible)
+            }
+            (.None, false)
+        }
+        .Image { path, title } => sync_headless_image_target(mut pop, req_ch, latest_gen, home, "img", .Image, cur_key, path, title, "")
+        .Video { path, title } => sync_headless_image_target(mut pop, req_ch, latest_gen, home, "vid", .Video, cur_key, path, title, "")
+        .Pdf { path, title } => sync_headless_image_target(mut pop, req_ch, latest_gen, home, "pdf", .Pdf, cur_key, path, title, "")
+        .Epub { path, title } => sync_headless_image_target(mut pop, req_ch, latest_gen, home, "epub", .Epub, cur_key, path, title, "")
+        .Audio { path, title } => sync_headless_image_target(mut pop, req_ch, latest_gen, home, "aud", .Audio, cur_key, path, title, "")
+        .MusicArt { uri, title, sub } => sync_headless_image_target(mut pop, req_ch, latest_gen, home, "mus", .MusicArt, cur_key, uri, title, sub)
+        .FileText { path, title } => {
+            if cur_key == pop.key {
+                return (clone_ui_popout(pop.current), false)
+            }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
+            pop.pending_ns = 0u64
+            let .Some(body) = read_text_file_preview(path, 8192u64) else {
+                return apply_headless_popout(mut pop, .None, cur_key)
+            }
+            wrap_headless_text(mut pop, body, cur_key, title)
+        }
+        .DirList { path, title } => {
+            if cur_key == pop.key {
+                return (clone_ui_popout(pop.current), false)
+            }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
+            pop.pending_ns = 0u64
+            let .Some((lines, total)) = read_dir_preview_lines(path, POPOUT_TEXT_MAX_LINES) else {
+                return apply_headless_popout(mut pop, .None, cur_key)
+            }
+            let dims = if total == 1u64 { "1 item" } else { "${total} items" }
+            apply_headless_popout(mut pop, .Text { lines: move lines, title, dims }, cur_key)
+        }
+        .Archive { path, title } => {
+            if cur_key == pop.key {
+                return (clone_ui_popout(pop.current), false)
+            }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
+            pop.pending_ns = 0u64
+            let .Some((lines, total)) = read_archive_preview_lines(path, POPOUT_TEXT_MAX_LINES) else {
+                return apply_headless_popout(mut pop, .None, cur_key)
+            }
+            let dims = if total == 1u64 { "1 entry" } else { "${total} entries" }
+            apply_headless_popout(mut pop, .Text { lines: move lines, title, dims }, cur_key)
+        }
+        .Text { key, raw, blob_path, title } => {
+            if key == pop.key {
+                return (clone_ui_popout(pop.current), false)
+            }
+            let _ = latest_gen.fetch_add(1u64, .AcqRel)
+            pop.inflight_key = ""
+            pop.pending_key = ""
+            pop.pending_ns = 0u64
+            let body = if !blob_path.is_empty() {
+                let bytes = std.sys.Fs.read_regular_bounded(blob_path, 8192u64) catch {
+                    std.sys.IoError { .. } => return apply_headless_popout(mut pop, .None, key)
+                }
+                std.text.from_utf8_lossy(bytes.view_of())
+            } else {
+                raw
+            }
+            if body.trim().is_empty() {
+                return apply_headless_popout(mut pop, .None, key)
+            }
+            wrap_headless_text(mut pop, body, key, title)
+        }
+    }
+}
+
 test "compute_popout_origin places popout right of centered launcher and flips on narrow displays" {
     let (lx, ly) = compute_popout_origin(1920.0, 1080.0)
     assert lx == 1224i32 && ly == 228i32
@@ -1011,4 +1328,122 @@ test "wrap_preview_text wraps long paragraphs, unbroken URLs, and truncates clea
     assert lines.len() >= 3u64 && tl == 1u64 && tc > 60u64
     let (url_lines, _, _) = wrap_preview_text("https://example.com/very/long/unbroken/path/segment/without/spaces", 20u64, 2u64)
     assert url_lines.len() == 2u64 && url_lines[1].ends_with("…")
+}
+
+test "sync_headless_popout handles non-previewable, text, cached HTM1, and async PreviewRes" {
+    provide { std.sys.SystemProcess, std.sys.MemFs } {
+        let home = "/memhome"
+        std.sys.Fs.make_dir_all("${home}/notes")?
+
+        let img_file = "${home}/notes/photo.png"
+        std.sys.Fs.write(img_file, Vec.filled<u8>(32u64, 9u8))?
+        let cpath = thumb_cache_path(home, "img", img_file)
+        let rgba = std.bytes.Bytes.from_vec(Vec.filled<u8>(20u64 * 10u64 * 4u64, 88u8))
+        let dec = DecodedPreview { rgba: move rgba, w: 20u64, h: 10u64, orig_w: 1920u64, orig_h: 1080u64 }
+        save_thumb_cache(home, cpath, dec, 0u64)
+
+        let uncached_file = "${home}/notes/cover.pdf"
+        std.sys.Fs.write(uncached_file, Vec.filled<u8>(64u64, 3u8))?
+        let pdf_cpath = thumb_cache_path(home, "pdf", uncached_file)
+
+        let txt_file = "${home}/notes/readme.md"
+        std.sys.Fs.write(txt_file, std.bytes.of_str("# Heading\nLine two of preview text"))?
+
+        let blob_file = "${home}/notes/clip.txt"
+        std.sys.Fs.write(blob_file, std.bytes.of_str("blob body content line 1\nline 2"))?
+
+        let mus_uri = "Artist/Album/01.flac"
+        let mus_cpath = thumb_cache_path(home, "mus", mus_uri)
+        let m_rgba = std.bytes.Bytes.from_vec(Vec.filled<u8>(16u64 * 16u64 * 4u64, 33u8))
+        let m_dec = DecodedPreview { rgba: move m_rgba, w: 16u64, h: 16u64, orig_w: 500u64, orig_h: 500u64 }
+        save_thumb_cache(home, mus_cpath, m_dec, 0u64)
+
+        let pop = make_headless_popout()
+        let req_ch = std.sync.Channel.unbounded<PreviewReq>()
+        let res_ch = std.sync.Channel.unbounded<PreviewRes>()
+        let latest_gen = std.sync.Atomic.new(0u64)
+
+        // 1. Non-previewable entry -> (None, false)
+        let app = make_entry(.App, "Alacritty", "Terminal", "alacritty", "", "", false, 0u64, false)
+        let (p0, c0) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(app), home)
+        assert p0 is .None && !c0
+
+        // 2. Long clipboard text -> Text with wrapped lines, changed == true; repeat -> changed == false
+        let body = "This is a long clipboard entry that exceeds forty-six characters and wraps cleanly."
+        let clip = make_entry(.Clipboard, "Clipboard item", "", "txt:${body}", "", "", false, 0u64, false)
+        let (p1, c1) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(clip.clone()), home)
+        assert c1
+        assert p1 is .Text { lines, title, dims } && lines.len() >= 2u64 && title == "Clipboard" && !dims.is_empty()
+
+        let (p1_rep, c1_rep) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(clip.clone()), home)
+        assert !c1_rep
+        assert p1_rep is .Text { .. }
+
+        // Transitioning to None -> (None, true)
+        let (p_none, c_none) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .None, home)
+        assert p_none is .None && c_none
+
+        // 3. Cached HTM1 .thmb hit -> Image immediately without dispatching to req_ch
+        let img_entry = make_entry(.File, "photo.png", "~/notes", img_file, "", "", false, 1u64, false)
+        let (p_img, c_img) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(img_entry.clone()), home)
+        assert c_img
+        assert p_img is .Image { path, w, h, title, dims }
+            && path == cpath && w == 20u64 && h == 10u64 && title == "photo.png" && dims == "1920×1080"
+        assert req_ch.try_recv() is .Err(_)
+
+        let (_, c_img_rep) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(img_entry.clone()), home)
+        assert !c_img_rep
+
+        // 4. Async PreviewRes delivered on res_ch -> UiPopout.Image with saved .thmb path and changed == true
+        let pdf_entry = make_entry(.File, "cover.pdf", "~/notes", uncached_file.clone(), "", "", false, 1u64, false)
+
+        // First tick starts debounce (stays unchanged)
+        let (_, c_wait) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(pdf_entry.clone()), home)
+        assert !c_wait
+
+        // Worker sends completed PreviewRes
+        let _ = res_ch.try_send(PreviewRes {
+            gen: 1u64
+            want_key: "pdf:${uncached_file}"
+            title: "cover.pdf"
+            dims: "12 pages"
+            img: .None
+            cache_path: pdf_cpath.clone()
+            img_w: 120u64
+            img_h: 160u64
+            orig_w: 120u64
+            orig_h: 160u64
+            lines: []
+        })
+        let (p_async, c_async) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(pdf_entry.clone()), home)
+        assert c_async
+        assert p_async is .Image { path, w, h, title, dims }
+            && path == pdf_cpath && w == 120u64 && h == 160u64 && title == "cover.pdf" && dims == "12 pages"
+
+        // 5. FileText, DirList, Clipboard blob:, and MusicArt cached hit
+        let txt_entry = make_entry(.File, "readme.md", "~/notes", txt_file, "", "", false, 1u64, false)
+        let (p_ftxt, c_ftxt) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(txt_entry), home)
+        assert c_ftxt && p_ftxt is .Text { lines, title, dims } && lines.len() == 2u64 && title == "readme.md" && dims.contains("2L")
+
+        let dir_entry = make_entry(.Dir, "notes", "~", "${home}/notes", "", "", true, 1u64, false)
+        let (p_dir, c_dir) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(dir_entry), home)
+        assert c_dir && p_dir is .Text { lines, title, dims } && lines.len() >= 2u64 && title == "notes" && dims.contains("items")
+
+        let blob_entry = make_entry(.Clipboard, "Clip blob", "", "blob:${blob_file}", "https://example.com", "", false, 0u64, false)
+        let (p_blob, c_blob) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(blob_entry), home)
+        assert c_blob && p_blob is .Text { lines, title, .. } && lines.len() == 2u64 && title == "Link"
+
+        let mus_entry = make_entry(.Music, "Track 01", "Artist - Album", mus_uri, "Artist", "", false, 0u64, false)
+        let (p_mus, c_mus) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, .Some(mus_entry), home)
+        assert c_mus && p_mus is .Image { path, w, h, title, dims }
+            && path == mus_cpath && w == 16u64 && h == 16u64 && title == "Track 01" && dims == "Artist - Album"
+
+        // clear_headless_popout resets state cleanly
+        clear_headless_popout(mut pop)
+        assert pop.current is .None && pop.key.is_empty() && pop.inflight_key.is_empty() && pop.pending_key.is_empty()
+        std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move res_ch)
+    }
 }

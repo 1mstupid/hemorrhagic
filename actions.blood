@@ -598,6 +598,32 @@ pub fn load_thumb_cache(cache_path: str, max_w: u64, max_h: u64) -> Option<(Deco
     .Some((DecodedPreview { rgba: move rgba, w, h, orig_w, orig_h }, meta))
 }
 
+// Header-only `HTM1` probe: validates file size via `stat` and reads only the 24-byte header
+// so Blood never copies ~570 KB of pixel payload into the daemon heap on cache hits.
+pub fn peek_thumb_cache(cache_path: str, max_w: u64, max_h: u64) -> Option<(u64, u64, u64, u64, u64)> needs { std.sys.Fs } {
+    if cache_path.is_empty() { return .None }
+    let st = std.sys.Fs.stat(cache_path) catch { std.sys.IoError { .. } => return .None }
+    if st.len < THUMB_HDR_BYTES { return .None }
+    let fd = std.sys.Fs.open(cache_path, .Read) catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let hdr = std.sys.Fs.read_exact_at(fd, 0u64, THUMB_HDR_BYTES) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let v = hdr.view_of()
+    if v.len() != THUMB_HDR_BYTES { return .None }
+    if read_u32_le(v, 0u64) != THUMB_MAGIC { return .None }
+    let w = read_u32_le(v, 4u64).to_u64()
+    let h = read_u32_le(v, 8u64).to_u64()
+    let orig_w = read_u32_le(v, 12u64).to_u64()
+    let orig_h = read_u32_le(v, 16u64).to_u64()
+    let meta = read_u32_le(v, 20u64).to_u64()
+    if w == 0u64 || h == 0u64 || w > max_w || h > max_h || w > 16384u64 || h > 16384u64 {
+        return .None
+    }
+    if st.len != THUMB_HDR_BYTES + w * h * 4u64 { return .None }
+    .Some((w, h, orig_w, orig_h, meta))
+}
+
 pub fn save_thumb_cache(home: str, cache_path: str, dec: DecodedPreview, meta: u64) needs { std.sys.Fs } {
     if home.is_empty() || cache_path.is_empty() { return }
     let dir = "${home}/.cache/hemorrhagic/thumbs"
@@ -1283,4 +1309,56 @@ test "build_editor_command uses parent dir for files, self dir for dirs, and dro
     let (d2, cmd2) = build_editor_command("/home/waltz/Projects/hemorrhagic", true, "")
     assert d2 == "/home/waltz/Projects/hemorrhagic"
     assert cmd2.contains("'sh'")
+}
+
+test "peek_thumb_cache validates HTM1 header and file size without reading pixels" {
+    provide { std.sys.MemFs } {
+        let home = "/memhome"
+        let src = "/memhome/pic.png"
+        std.sys.Fs.make_dir_all("/memhome")?
+        std.sys.Fs.write(src, Vec.filled<u8>(16u64, 1u8))?
+
+        let cpath = thumb_cache_path(home, "img", src)
+        assert !cpath.is_empty()
+        assert peek_thumb_cache("", 400u64, 400u64) is .None
+        assert peek_thumb_cache(cpath, 400u64, 400u64) is .None
+
+        let rgba = std.bytes.Bytes.from_vec(Vec.filled<u8>(4u64 * 3u64 * 4u64, 55u8))
+        let dec = DecodedPreview { rgba: move rgba, w: 4u64, h: 3u64, orig_w: 800u64, orig_h: 600u64 }
+        save_thumb_cache(home, cpath, dec, 42u64)
+
+        assert peek_thumb_cache(cpath, 400u64, 400u64)
+            is .Some((w, h, ow, oh, meta))
+            && w == 4u64 && h == 3u64 && ow == 800u64 && oh == 600u64 && meta == 42u64
+        // Exceeding max_w/max_h must be rejected.
+        assert peek_thumb_cache(cpath, 3u64, 400u64) is .None
+        assert peek_thumb_cache(cpath, 400u64, 2u64) is .None
+
+        // Corrupt magic
+        let bad_magic = "${home}/.cache/hemorrhagic/thumbs/bad_magic.thmb"
+        let bm = Vec.filled<u8>(THUMB_HDR_BYTES + 16u64, 0u8)
+        bm[0] = 66u8
+        bm[4] = 2u8
+        bm[8] = 2u8
+        std.sys.Fs.write(bad_magic, bm)?
+        assert peek_thumb_cache(bad_magic, 400u64, 400u64) is .None
+
+        // Size mismatch (header claims 2x2 = 16px = 64 bytes, file only has 24 + 16 bytes)
+        let bad_len = "${home}/.cache/hemorrhagic/thumbs/bad_len.thmb"
+        let bl: Vec<u8> = []
+        push_u32_le(mut bl, THUMB_MAGIC)
+        push_u32_le(mut bl, 2u32)
+        push_u32_le(mut bl, 2u32)
+        push_u32_le(mut bl, 2u32)
+        push_u32_le(mut bl, 2u32)
+        push_u32_le(mut bl, 0u32)
+        for _i in 0..8u64 { bl.push(0u8) }
+        std.sys.Fs.write(bad_len, bl)?
+        assert peek_thumb_cache(bad_len, 400u64, 400u64) is .None
+
+        // Truncated header (< 24 bytes)
+        let short = "${home}/.cache/hemorrhagic/thumbs/short.thmb"
+        std.sys.Fs.write(short, Vec.filled<u8>(12u64, 0u8))?
+        assert peek_thumb_cache(short, 400u64, 400u64) is .None
+    }
 }
