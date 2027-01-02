@@ -41,7 +41,7 @@ pub enum Msg {
     QueryChanged { value: str }
     Move { delta: i64, wrap: bool }
     SetScope { scope: QueryMode, toggle: bool }
-    CycleScope { reverse: bool }
+    ActivateSlot { slot: u64 }
     ToggleHint
     TogglePin
     Activate { shift: bool, ctrl: bool }
@@ -89,8 +89,12 @@ pub struct AppState {
     pub status_msg: str = ""
     pub should_exec: Option<Entry> = .None
     pub exec_query: str = ""
+    pub exec_scope: QueryMode = .Unified
     pub exec_shift: bool = false
     pub exec_ctrl: bool = false
+    pub last_file_scope: QueryMode = .Unified
+    pub last_file_query: str = ""
+    pub last_file_root: str = ""
     pub daemon_mode: bool = false
     pub visible: bool = true
     pub hide_requested: bool = false
@@ -115,6 +119,59 @@ priv fn is_panel_open(s: AppState) -> bool {
     !s.query.is_empty() || !(s.scope is .Unified) || !s.file_root.is_empty() || s.peek_open
 }
 
+pub fn select_initial_window_row(results: [Entry], active_win_addr: str) -> u64 {
+    if results.len() == 0u64 || active_win_addr.is_empty() { return 0u64 }
+    let active_low = std.text.ascii_lower_str(active_win_addr)
+    for i in 0..results.len() {
+        let e = results[i]
+        if (e.kind is .Window) && std.text.ascii_lower_str(e.value) != active_low {
+            return i
+        }
+    }
+    0u64
+}
+
+pub fn should_revert_preview_before_exec(chosen: Entry, shift: bool) -> bool {
+    (chosen.kind is .Window) && shift
+}
+
+pub fn resolve_exec_frecency_target(chosen: Entry, scope: QueryMode, shift: bool, idx: Index) -> (Option<Entry>, bool) {
+    if chosen.kind is .Window {
+        if match_window_app_index(chosen, idx.class_apps) is .Some(app_ix) && app_ix < idx.apps.len() {
+            if scope is .Unified {
+                return (.Some(idx.apps[app_ix].clone()), true)
+            }
+            if shift {
+                return (.Some(idx.apps[app_ix].clone()), false)
+            }
+        }
+        return (.None, false)
+    }
+    (.Some(chosen.clone()), true)
+}
+
+pub fn capture_last_file_session(scope: QueryMode, file_root: str, query: str) -> Option<(QueryMode, str, str)> {
+    let (eff_mode, term) = resolve_mode(scope, query)
+    if eff_mode is .Files {
+        if !term.is_empty() || !file_root.is_empty() {
+            return .Some((.Files, file_root.clone(), term))
+        }
+        return .None
+    }
+    if eff_mode is .PathBrowse && !term.is_empty() {
+        return .Some((.PathBrowse, "", term))
+    }
+    .None
+}
+
+priv fn record_last_file_session(mut s: AppState) {
+    if capture_last_file_session(s.scope, s.file_root, s.query) is .Some((sc, root, q)) {
+        s.last_file_scope = sc
+        s.last_file_root = root
+        s.last_file_query = q
+    }
+}
+
 priv fn recompute(mut s: AppState) needs { std.sys.Fs } {
     let (eff_mode, term) = resolve_mode(s.scope, s.query)
     if eff_mode is .PathBrowse {
@@ -135,6 +192,10 @@ priv fn recompute(mut s: AppState) needs { std.sys.Fs } {
     }
     s.selected = 0u64
     s.scroll_off = 0u64
+    if (eff_mode is .Windows) && term.is_empty() && s.results.len() > 0u64 {
+        s.selected = select_initial_window_row(s.results.view_of(), s.orig_hypr.win_addr)
+        clamp_scroll(mut s)
+    }
 }
 
 priv fn clamp_scroll(mut s: AppState) {
@@ -533,9 +594,19 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 106u32 }, ctrl, Msg.Move { delta: 1i64, wrap: true })  // Ctrl+j
         v.key(ui.KeyIn.Char { ch: 107u32 }, ctrl, Msg.Move { delta: -1i64, wrap: true }) // Ctrl+k
 
-        // Fast Modal Scopes: Ctrl+W/T/F/B/D/M/;/V/P/S/G + Tab/Shift+Tab
-        v.key(ui.KeyIn.Tab, ui.Mods {}, Msg.CycleScope { reverse: false })
-        v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, Msg.CycleScope { reverse: true })
+        // Entry cycling (Tab / Shift+Tab) and always-on visible row jump chords (Ctrl+1..8)
+        v.key(ui.KeyIn.Tab, ui.Mods {}, Msg.Move { delta: 1i64, wrap: true })
+        v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, Msg.Move { delta: -1i64, wrap: true })
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ctrl, Msg.ActivateSlot { slot: 0u64 })
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ctrl, Msg.ActivateSlot { slot: 1u64 })
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ctrl, Msg.ActivateSlot { slot: 2u64 })
+        v.key(ui.KeyIn.Char { ch: 52u32 }, ctrl, Msg.ActivateSlot { slot: 3u64 })
+        v.key(ui.KeyIn.Char { ch: 53u32 }, ctrl, Msg.ActivateSlot { slot: 4u64 })
+        v.key(ui.KeyIn.Char { ch: 54u32 }, ctrl, Msg.ActivateSlot { slot: 5u64 })
+        v.key(ui.KeyIn.Char { ch: 55u32 }, ctrl, Msg.ActivateSlot { slot: 6u64 })
+        v.key(ui.KeyIn.Char { ch: 56u32 }, ctrl, Msg.ActivateSlot { slot: 7u64 })
+
+        // Fast Modal Scopes: Ctrl+W/T/F/B/D/M/;/V/P/./S
         v.key(ui.KeyIn.Char { ch: 119u32 }, ctrl, Msg.SetScope { scope: .Windows, toggle: true })   // Ctrl+w -> win
         v.key(ui.KeyIn.Char { ch: 116u32 }, ctrl, Msg.SetScope { scope: .Tabs, toggle: true })      // Ctrl+t -> tab
         v.key(ui.KeyIn.Char { ch: 102u32 }, ctrl, Msg.SetScope { scope: .Files, toggle: true })     // Ctrl+f -> fil
@@ -751,11 +822,15 @@ priv fn activate_at(mut s: AppState, mut cmds: ui.Cmds<Msg>, index: u64, shift: 
         s.hint_mode = from_hint && s.results.len() > 0u64
         cmds.focus(search_field_id())
     } else {
-        // Keep the live-previewed window/tab when committing an activation.
-        s.did_preview_win = false
-        s.did_preview_tab = false
+        // Keep the live-previewed window/tab when committing normal focus, but retain preview
+        // flags for Window+Shift so hide/exit reverts back to the user's original workspace first.
+        if !should_revert_preview_before_exec(e, shift) {
+            s.did_preview_win = false
+            s.did_preview_tab = false
+        }
         s.should_exec = .Some(e.clone())
         s.exec_query = s.query.clone()
+        s.exec_scope = s.scope
         s.exec_shift = shift
         s.exec_ctrl = ctrl
         s.hint_mode = false
@@ -856,6 +931,13 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
                 if delta > 0i64 {
                     s.peek_open = true
                     recompute(mut s)
+                } else if delta < 0i64 && !(s.last_file_scope is .Unified) {
+                    s.scope = s.last_file_scope
+                    s.file_root = s.last_file_root.clone()
+                    s.query = s.last_file_query.clone()
+                    s.peek_open = false
+                    recompute(mut s)
+                    cmds.focus(search_field_id())
                 }
                 return move cmds
             }
@@ -888,8 +970,12 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             recompute(mut s)
             cmds.focus(search_field_id())
         }
-        .CycleScope { .. } => {
-            cmds.focus(search_field_id())
+        .ActivateSlot { slot } => {
+            s.last_j_ns = 0u64
+            s.hint_mode = false
+            if is_panel_open(s) && s.scroll_off + slot < s.results.len() {
+                activate_at(mut s, mut cmds, s.scroll_off + slot, false, false, false)
+            }
         }
         .DrillIn => {
             s.last_j_ns = 0u64
@@ -997,6 +1083,11 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
                 if e.kind is .File || e.kind is .Dir {
+                    let ts = now_epoch_sec()
+                    frecency_record(mut s.idx.frecency, e, ts)
+                    frecency_record_query(mut s.idx.frecency, s.query, e)
+                    save_frecency(s.idx.home, s.idx.frecency)
+                    record_last_file_session(mut s)
                     open_in_editor(e.value, e.kind is .Dir)
                     dismiss_or_quit(mut s, mut cmds)
                 }
@@ -1006,9 +1097,19 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             if is_panel_open(s) && s.selected < s.results.len() {
                 let e = s.results[s.selected]
                 if e.kind is .File {
+                    let ts = now_epoch_sec()
+                    frecency_record(mut s.idx.frecency, e, ts)
+                    frecency_record_query(mut s.idx.frecency, s.query, e)
+                    save_frecency(s.idx.home, s.idx.frecency)
+                    record_last_file_session(mut s)
                     open_in_terminal(e.value, false)
                     dismiss_or_quit(mut s, mut cmds)
                 } else if e.kind is .Dir {
+                    let ts = now_epoch_sec()
+                    frecency_record(mut s.idx.frecency, e, ts)
+                    frecency_record_query(mut s.idx.frecency, s.query, e)
+                    save_frecency(s.idx.home, s.idx.frecency)
+                    record_last_file_session(mut s)
                     open_in_terminal(e.value, true)
                     dismiss_or_quit(mut s, mut cmds)
                 }
@@ -1196,21 +1297,26 @@ priv fn now_epoch_sec() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1000000000i64
 }
 
-priv fn execute_chosen(mut state: AppState, chosen: Entry, raw_query: str, shift: bool, ctrl: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+priv fn execute_chosen(mut state: AppState, chosen: Entry, raw_query: str, exec_scope: QueryMode, shift: bool, ctrl: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     if chosen.kind is .Action && chosen.value == "internal:clear-frecency" {
         clear_frecency(state.idx.home, mut state.idx.frecency)
         return
     }
     let ts = now_epoch_sec()
-    frecency_record(mut state.idx.frecency, chosen, ts)
-    frecency_record_query(mut state.idx.frecency, raw_query, chosen)
-    save_frecency(state.idx.home, state.idx.frecency)
+    let (target_opt, record_pick) = resolve_exec_frecency_target(chosen, exec_scope, shift, state.idx)
+    if target_opt is .Some(target) {
+        frecency_record(mut state.idx.frecency, target, ts)
+        if record_pick {
+            frecency_record_query(mut state.idx.frecency, raw_query, target)
+        }
+        save_frecency(state.idx.home, state.idx.frecency)
+    }
     activate_entry(chosen, shift, ctrl, state.idx)
 }
 
 // ── Standalone One-Shot Mode (`hemorrhagic`) ─────────────────────────────────
 
-priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
+priv fn run_standalone(init_scope: QueryMode, init_hints: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, ui.WaylandHost } {
     let home = std.sys.Env.var("HOME") ?? ""
     let pal = load_palette(home)
     let idx = build_index()
@@ -1222,6 +1328,8 @@ priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
         pal
         idx
         matcher
+        scope: init_scope
+        peek_open: init_hints && (init_scope is .Unified)
         orig_hypr
         orig_tab_id
         icon_theme_light: pal.light
@@ -1230,6 +1338,7 @@ priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
         visible: true
     }
     recompute(mut state)
+    state.hint_mode = init_hints && state.results.len() > 0u64
 
     let sh = ui.Window.open_layer(
         PANEL_W,
@@ -1287,8 +1396,12 @@ priv fn run_standalone() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process,
         release_icon_cache(mut state, mut sh)
         close_popout(mut pop)
         sh.close()
+        record_last_file_session(mut state)
         if state.should_exec is .Some(chosen) {
-            execute_chosen(mut state, chosen, state.exec_query, state.exec_shift, state.exec_ctrl)
+            if should_revert_preview_before_exec(chosen, state.exec_shift) && (state.did_preview_win || state.did_preview_tab) {
+                revert_live_preview(mut state)
+            }
+            execute_chosen(mut state, chosen, state.exec_query, state.exec_scope, state.exec_shift, state.exec_ctrl)
         } else if state.did_preview_win || state.did_preview_tab {
             revert_live_preview(mut state)
         }
@@ -1377,9 +1490,11 @@ priv fn show_daemon_panel(
     latest_gen: std.sync.Atomic<u64>,
     mut scene: ui.Scene<Msg>,
     mut state: AppState,
+    init_scope: QueryMode,
+    init_hints: bool,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
     state.now_sec = now_epoch_sec()
-    state.scope = .Unified
+    state.scope = init_scope
     state.query = ""
     state.hint_mode = false
     state.last_j_ns = 0u64
@@ -1389,10 +1504,11 @@ priv fn show_daemon_panel(
     state.did_preview_tab = false
     state.last_preview_win = ""
     state.last_preview_tab = ""
-    state.peek_open = false
+    state.peek_open = init_hints && (init_scope is .Unified)
     state.status_msg = ""
     state.should_exec = .None
     state.exec_query = ""
+    state.exec_scope = init_scope
     state.exec_shift = false
     state.exec_ctrl = false
     state.hide_requested = false
@@ -1403,11 +1519,43 @@ priv fn show_daemon_panel(
     focus_search_and_present(mut sh, mut scene, mut state)
     refresh_live_state(mut state, mut sh)
     recompute(mut state)
+    state.hint_mode = init_hints && state.results.len() > 0u64
+    sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
+    step_and_present(mut sh, mut scene, state)
+}
+
+priv fn switch_visible_scope(
+    mut sh: ui.Window,
+    mut pop: ImagePopout,
+    req_ch: std.sync.Channel<PreviewReq>,
+    res_ch: std.sync.Channel<PreviewRes>,
+    latest_gen: std.sync.Atomic<u64>,
+    mut scene: ui.Scene<Msg>,
+    mut state: AppState,
+    scope: QueryMode,
+    hints: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost, ui.WaylandHost } {
+    if state.did_preview_win || state.did_preview_tab {
+        revert_live_preview(mut state)
+    }
+    record_last_file_session(mut state)
+    state.scope = scope
+    state.query = ""
+    state.file_root = ""
+    state.path_dir_cached = ""
+    state.last_j_ns = 0u64
+    state.status_msg = ""
+    state.peek_open = hints && (scope is .Unified)
+    recompute(mut state)
+    state.hint_mode = hints && state.results.len() > 0u64
+    scene.invalidate()
+    focus_search_and_present(mut sh, mut scene, mut state)
     sync_image_popout(mut pop, req_ch, res_ch, latest_gen, state, sh)
     step_and_present(mut sh, mut scene, state)
 }
 
 priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, latest_gen: std.sync.Atomic<u64>, mut state: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, ui.WindowHost } {
+    record_last_file_session(mut state)
     state.hide_requested = false
     state.hint_mode = false
     state.last_j_ns = 0u64
@@ -1420,13 +1568,18 @@ priv fn hide_daemon_panel(mut sh: ui.Window, mut pop: ImagePopout, latest_gen: s
     }
     let chosen_opt = std.mem.take(mut state.should_exec)
     let raw_q = state.exec_query.clone()
+    let exec_scope = state.exec_scope
     let shift = state.exec_shift
     let ctrl = state.exec_ctrl
     state.exec_query = ""
+    state.exec_scope = .Unified
     state.exec_shift = false
     state.exec_ctrl = false
     if chosen_opt is .Some(chosen) {
-        execute_chosen(mut state, chosen, raw_q, shift, ctrl)
+        if should_revert_preview_before_exec(chosen, shift) && (state.did_preview_win || state.did_preview_tab) {
+            revert_live_preview(mut state)
+        }
+        execute_chosen(mut state, chosen, raw_q, exec_scope, shift, ctrl)
     } else if state.did_preview_win || state.did_preview_tab {
         revert_live_preview(mut state)
     }
@@ -1521,16 +1674,22 @@ priv fn run_daemon() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
             if ipc_fired {
                 if drain_ipc_commands(listener) is .Some(cmd) {
                     match cmd {
-                        .Toggle { .. } => {
+                        .Toggle { scope, hints } => {
                             if state.visible {
-                                state.hide_requested = true
+                                if state.scope == scope {
+                                    state.hide_requested = true
+                                } else {
+                                    switch_visible_scope(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state, scope, hints)
+                                }
                             } else {
-                                show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state)
+                                show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state, scope, hints)
                             }
                         }
-                        .Show { .. } => {
+                        .Show { scope, hints } => {
                             if !state.visible {
-                                show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state)
+                                show_daemon_panel(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state, scope, hints)
+                            } else {
+                                switch_visible_scope(mut sh, mut pop, req_ch, res_ch, latest_gen, mut scene, mut state, scope, hints)
                             }
                         }
                         .Hide => {
@@ -1684,18 +1843,23 @@ pub fn main() -> u8 {
                 return run_daemon()
             }
             if cmd == "toggle" || cmd == "show" {
+                let tail: Vec<str> = []
+                for i in 1..args.len() {
+                    tail.push(args[i].clone())
+                }
+                let (scope, hints) = parse_cli_scope_hints(tail.view_of())
                 let sock = ipc_socket_path()
-                if send_ipc_command(sock, cmd) {
+                if send_ipc_command(sock, format_ipc_cmd(cmd, scope, hints)) {
                     return 0u8
                 }
-                return run_standalone()
+                return run_standalone(scope, hints)
             }
             if cmd == "hide" || cmd == "reload" || cmd == "quit" {
                 let sock = ipc_socket_path()
                 return if send_ipc_command(sock, cmd) { 0u8 } else { 1u8 }
             }
         }
-        run_standalone()
+        run_standalone(.Unified, false)
     }
 }
 
@@ -1794,4 +1958,49 @@ test "trim_idle_state clears transient live data while preserving static index, 
     assert st.idx.bookmarks.len() == 1u64 && st.idx.music.len() == 1u64
     assert st.idx.actions.len() == 1u64 && st.idx.emojis.len() == 1u64
     assert st.idx.pins.len() == 1u64
+}
+
+test "select_initial_window_row skips active window and falls back to 0" {
+    let w0 = make_entry(.Window, "WS1", "cls · ws 1", "aaa", "cls", "WS1", false, 0u64, false)
+    let w1 = make_entry(.Window, "WS2", "cls · ws 2", "bbb", "cls", "WS2", false, 0u64, false)
+    let two: Vec<Entry> = [w0.clone(), w1.clone()]
+    assert select_initial_window_row(two.view_of(), "aaa") == 1u64
+    assert select_initial_window_row(two.view_of(), "bbb") == 0u64
+    assert select_initial_window_row(two.view_of(), "zzz") == 0u64
+    let one: Vec<Entry> = [w0]
+    assert select_initial_window_row(one.view_of(), "aaa") == 0u64
+}
+
+test "should_revert_preview_before_exec triggers only on Window + Shift" {
+    let w = make_entry(.Window, "Term", "alacritty", "aaa", "alacritty", "Term", false, 0u64, false)
+    let a = make_entry(.App, "Alacritty", "Terminal", "alacritty", "Alacritty.desktop", "Alacritty", false, 0u64, false)
+    assert should_revert_preview_before_exec(w, true)
+    assert !should_revert_preview_before_exec(w, false)
+    assert !should_revert_preview_before_exec(a, true)
+}
+
+test "resolve_exec_frecency_target records matched App in Unified and skips query_picks in Windows scope" {
+    let ca: Map<str, u64> = Map.new()
+    ca.insert("helium", 0u64)
+    let app = make_entry(.App, "Helium", "Browser", "helium", "helium.desktop", "Helium", false, 0u64, false)
+    let win = make_entry(.Window, "GitHub", "helium · ws 1", "aaa", "helium", "GitHub helium", false, 0u64, false)
+    let idx = Index { apps: [app], class_apps: ca }
+
+    let (t1, qp1) = resolve_exec_frecency_target(win, .Unified, false, idx)
+    assert t1 is .Some(e1) && (e1.kind is .App) && e1.value == "helium" && qp1
+
+    let (t2, qp2) = resolve_exec_frecency_target(win, .Windows, false, idx)
+    assert t2 is .None && !qp2
+
+    let (t3, qp3) = resolve_exec_frecency_target(win, .Windows, true, idx)
+    assert t3 is .Some(e3) && (e3.kind is .App) && e3.value == "helium" && !qp3
+}
+
+test "capture_last_file_session records non-empty Files/PathBrowse and skips empty Ctrl+f peeks" {
+    assert capture_last_file_session(.Files, "", "") is .None
+    assert capture_last_file_session(.Windows, "", "alac") is .None
+    assert capture_last_file_session(.Files, "/home/waltz/Projects", "") is .Some((.Files, "/home/waltz/Projects", ""))
+    assert capture_last_file_session(.Unified, "", "f flake.nix") is .Some((.Files, "", "flake.nix"))
+    assert capture_last_file_session(.Unified, "", "~/Projects/a") is .Some((.Files, "", "Projects/a"))
+    assert capture_last_file_session(.Unified, "", "/etc/nix") is .Some((.PathBrowse, "", "/etc/nix"))
 }
