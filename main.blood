@@ -30,7 +30,10 @@ priv const POLL_WAIT_VISIBLE_NS: u64 = 16000000u64      // 16 ms while visible (
 priv const POLL_WAIT_HIDDEN_NS: u64 = 5000000000u64     // 5 s while hidden (0% idle CPU)
 priv const BG_REINDEX_NS: u64 = 300000000000u64         // 5m lazy reindex cadence while hidden
 priv const MAX_PENDING_INBOX: u64 = 4096u64
+priv const MAX_PENDING_CLIENTS: u64 = 16u64
+priv const PENDING_TIMEOUT_NS: u64 = 2000000000u64 // 2s deadline for handshake / CLI command / closing flush
 priv const MAX_UI_INBOX: u64 = 65536u64
+pub const MAX_UI_OUTBOX: u64 = 262144u64          // 256 KiB cap on queued bytes to UI client
 
 pub struct AppState {
     pub pal: Palette
@@ -1191,6 +1194,7 @@ priv fn execute_chosen(mut state: AppState, chosen: Entry, raw_query: str, exec_
 
 // ── Headless `std.sys.Poll` Unix NDJSON Server ───────────────────────────────
 
+@derive(Copy)
 priv enum NetStep {
     Moved { n: u64 }
     Blocked
@@ -1291,17 +1295,96 @@ priv fn flush_conn_best_effort(fd: std.os.Fd, mut conn: LineConn) needs { std.sy
     if at > 0u64 { conn.outbox.consume(at) }
 }
 
+@derive(Copy, Eq)
+priv enum PushOutcome {
+    Sent
+    NoClient
+    Disconnected
+}
+
 priv struct PendingClient {
     priv raw: i32
     priv fd: std.os.Fd
     priv conn: LineConn
     priv closing: bool = false
+    priv deadline_ns: u64
 }
 
 priv struct UiClient {
     priv raw: i32
     priv fd: std.os.Fd
     priv conn: LineConn
+    priv pending_frame: str = ""
+    priv has_pending_frame: bool = false
+}
+
+pub fn line_conn_queue_bounded(mut c: LineConn, line: str, max_outbox: u64) -> bool {
+    let add = line.len() + 1u64
+    if add > max_outbox || c.outbox.len() > max_outbox - add {
+        return false
+    }
+    line_conn_push_line(mut c, line)
+    true
+}
+
+priv fn can_accept_pending(cur_len: u64) -> bool {
+    cur_len < MAX_PENDING_CLIENTS
+}
+
+priv fn reap_expired_pending(mut poll: std.sys.Poller, mut pending: Vec<PendingClient>, now_ns: u64) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    if pending.len() == 0u64 { return 0u64 }
+    let kept: Vec<PendingClient> = Vec.new_linear<PendingClient>()
+    let reaped: u64 = 0u64
+    while pending.len() > 0u64 {
+        let .Some(pcl) = (try { .Some(pending.pop_linear()?) } catch { std.NotFound {} => .None }) else { break }
+        if now_ns >= pcl.deadline_ns {
+            let PendingClient { raw, fd, .. } = move pcl
+            std.sys.Poll.deregister(mut poll, raw) ?? ()
+            close_fd(move fd)
+            reaped += 1u64
+        } else {
+            kept.push_linear(move pcl)
+        }
+    }
+    while kept.len() > 0u64 {
+        let .Some(pcl) = (try { .Some(kept.pop_linear()?) } catch { std.NotFound {} => .None }) else { break }
+        pending.push_linear(move pcl)
+    }
+    let _ = Vec.drain_with<PendingClient>(move kept, |move pcl: PendingClient| {
+        let PendingClient { fd, .. } = move pcl
+        close_fd(move fd)
+    })
+    reaped
+}
+
+priv fn next_poll_timeout_ns(visible: bool, pending: Vec<PendingClient>, now_ns: u64) -> u64 {
+    let base = if visible { POLL_WAIT_VISIBLE_NS } else { POLL_WAIT_HIDDEN_NS }
+    let items = pending.view_linear()
+    let best = base
+    for i in 0..items.len() {
+        let dl = items[i].deadline_ns
+        let rem = if now_ns >= dl { POLL_WAIT_VISIBLE_NS } else { dl - now_ns }
+        if rem < best {
+            best = if rem < POLL_WAIT_VISIBLE_NS { POLL_WAIT_VISIBLE_NS } else { rem }
+        }
+    }
+    best
+}
+
+priv fn flush_ui_client_outbox(mut poll: std.sys.Poller, fd: std.os.Fd, raw: i32, mut cl_conn: LineConn, mut pending_frame: str, mut has_pending_frame: bool) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if !flush_conn_outbox(mut poll, fd, raw, mut cl_conn, true) {
+        return false
+    }
+    if cl_conn.outbox.len() == 0u64 && has_pending_frame {
+        let next = pending_frame.clone()
+        pending_frame = ""
+        has_pending_frame = false
+        if !line_conn_queue_bounded(mut cl_conn, next, MAX_UI_OUTBOX) {
+            return false
+        }
+        return flush_conn_outbox(mut poll, fd, raw, mut cl_conn, true)
+    }
+    true
 }
 
 priv fn find_pending_client(clients: Vec<PendingClient>, raw: i32) -> Option<u64> {
@@ -1342,19 +1425,45 @@ priv fn close_ui_client_now(mut poll: std.sys.Poller, mut ui_clients: Vec<UiClie
     }
 }
 
-priv fn send_ui_line_now(mut poll: std.sys.Poller, mut ui_clients: Vec<UiClient>, line: str) -> bool needs { std.sys.Poll, std.sys.Net } {
+priv fn send_ui_line_now(mut poll: std.sys.Poller, mut ui_clients: Vec<UiClient>, line: str, is_frame: bool) -> PushOutcome needs { std.sys.Poll, std.sys.Net } {
     let .Some(cl) = (try { .Some(ui_clients.pop_linear()?) } catch { std.NotFound {} => .None }) else {
-        return false
+        return .NoClient
     }
-    let UiClient { raw, fd, conn } = move cl
-    line_conn_push_line(mut conn, line)
-    if flush_conn_outbox(mut poll, fd, raw, mut conn, true) {
-        ui_clients.push_linear(UiClient { raw, fd: move fd, conn: move conn })
-        true
+    let UiClient { raw, fd, conn, pending_frame, has_pending_frame } = move cl
+    let ok = if conn.outbox.len() > 0u64 {
+        // Already awaiting Writable readiness: coalesce superseded frames instead of
+        // growing outbox or issuing redundant send_from syscalls.
+        if is_frame {
+            if line.len() + 1u64 <= MAX_UI_OUTBOX {
+                pending_frame = line.clone()
+                has_pending_frame = true
+                true
+            } else {
+                false
+            }
+        } else {
+            pending_frame = ""
+            has_pending_frame = false
+            line_conn_queue_bounded(mut conn, line, MAX_UI_OUTBOX)
+        }
+    } else {
+        if !is_frame {
+            pending_frame = ""
+            has_pending_frame = false
+        }
+        if line_conn_queue_bounded(mut conn, line, MAX_UI_OUTBOX) {
+            flush_ui_client_outbox(mut poll, fd, raw, mut conn, mut pending_frame, mut has_pending_frame)
+        } else {
+            false
+        }
+    }
+    if ok {
+        ui_clients.push_linear(UiClient { raw, fd: move fd, conn: move conn, pending_frame, has_pending_frame })
+        .Sent
     } else {
         std.sys.Poll.deregister(mut poll, raw) ?? ()
         close_fd(move fd)
-        false
+        .Disconnected
     }
 }
 
@@ -1572,11 +1681,11 @@ priv fn push_current_frame(
     mut state: AppState,
     popout: UiPopout,
     set_query: bool,
-) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if ui_clients.len() == 0u64 { return false }
+) -> PushOutcome needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if ui_clients.len() == 0u64 { return .NoClient }
     let frame = build_ui_frame(mut state, popout, set_query)
     let json = serialize_ui_frame(frame)
-    send_ui_line_now(mut poll, mut ui_clients, json)
+    send_ui_line_now(mut poll, mut ui_clients, json, true)
 }
 
 priv fn handle_ui_disconnect(
@@ -1620,7 +1729,7 @@ priv fn show_daemon_panel(
     mut state: AppState,
     init_scope: QueryMode,
     init_hints: bool,
-) -> (bool, bool) needs { std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Stdio } {
+) -> (bool, bool, bool) needs { std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     state.now_sec = now_epoch_sec()
     state.scope = init_scope
     state.query = ""
@@ -1648,11 +1757,22 @@ priv fn show_daemon_panel(
     clear_headless_popout(mut pop)
 
     // Phase 1: push empty bar frame immediately (<1ms) before live IPC refreshes.
+    // If sending fails on a dead client, reap and respawn right away.
     let sent_phase1 = false
+    let ui_available = true
     if ui_clients.len() > 0u64 {
-        sent_phase1 = push_current_frame(mut poll, mut ui_clients, mut state, .None, true)
+        match push_current_frame(mut poll, mut ui_clients, mut state, .None, true) {
+            .Sent => sent_phase1 = true
+            .Disconnected => {
+                reap_ui_children(mut ui_children, true)
+                ui_available = ensure_ui_spawned(mut ui_children, sock_path)
+            }
+            .NoClient => {
+                ui_available = ensure_ui_spawned(mut ui_children, sock_path)
+            }
+        }
     } else {
-        let _ = ensure_ui_spawned(mut ui_children, sock_path)
+        ui_available = ensure_ui_spawned(mut ui_children, sock_path)
     }
 
     refresh_live_state(mut state)
@@ -1660,10 +1780,15 @@ priv fn show_daemon_panel(
     finalize_panel_reveal(mut state, init_hints)
     let (popout_val, _) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, selected_entry_opt(state), state.idx.home)
     if ui_clients.len() > 0u64 {
-        let sent_phase2 = push_current_frame(mut poll, mut ui_clients, mut state, popout_val, !sent_phase1)
-        if sent_phase2 { (false, false) } else { (true, true) }
+        match push_current_frame(mut poll, mut ui_clients, mut state, popout_val, !sent_phase1) {
+            .Sent => (false, false, false)
+            .Disconnected => (false, false, true)
+            .NoClient => if ui_available { (true, true, false) } else { (false, false, true) }
+        }
+    } else if ui_available {
+        (true, true, false)
     } else {
-        (true, true)
+        (false, false, true)
     }
 }
 
@@ -1677,7 +1802,7 @@ priv fn switch_visible_scope(
     mut state: AppState,
     scope: QueryMode,
     hints: bool,
-) -> (bool, bool) needs { std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Clock } {
+) -> (bool, bool, bool) needs { std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net } {
     if state.did_preview_win || state.did_preview_tab {
         revert_live_preview(mut state)
     }
@@ -1696,16 +1821,17 @@ priv fn switch_visible_scope(
     recompute(mut state)
     finalize_panel_reveal(mut state, hints)
     let (popout_val, _) = sync_headless_popout(mut pop, req_ch, res_ch, latest_gen, selected_entry_opt(state), state.idx.home)
-    if push_current_frame(mut poll, mut ui_clients, mut state, popout_val, true) {
-        (false, false)
-    } else {
-        (true, true)
+    match push_current_frame(mut poll, mut ui_clients, mut state, popout_val, true) {
+        .Sent => (false, false, false)
+        .Disconnected => (false, false, true)
+        .NoClient => (true, true, false)
     }
 }
 
 priv fn hide_daemon_panel(
     mut poll: std.sys.Poller,
     mut ui_clients: Vec<UiClient>,
+    mut ui_children: Vec<std.sys.IoChild>,
     mut pop: HeadlessPopout,
     latest_gen: std.sync.Atomic<u64>,
     dns_gen: std.sync.Atomic<u64>,
@@ -1721,7 +1847,9 @@ priv fn hide_daemon_panel(
     if state.visible {
         state.visible = false
         if ui_clients.len() > 0u64 {
-            let _ = send_ui_line_now(mut poll, mut ui_clients, serialize_ui_cmd("hide"))
+            if send_ui_line_now(mut poll, mut ui_clients, serialize_ui_cmd("hide"), false) is .Disconnected {
+                reap_ui_children(mut ui_children, true)
+            }
         }
     }
     let chosen_opt = std.mem.take(mut state.should_exec)
@@ -1801,6 +1929,7 @@ priv fn run_server_loop(
     let pop = make_headless_popout()
     let ui_dirty = initial_dirty
     let ui_set_query = initial_set_query
+    let exit_code: u8 = 0u8
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
 
     let (mpd_port, mpd_pass) = mpd_tcp_endpoint()
@@ -1822,7 +1951,9 @@ priv fn run_server_loop(
             if state.quit_requested { break }
             if !state.daemon_mode && state.hide_requested { break }
 
-            let timeout_ns = if state.visible { POLL_WAIT_VISIBLE_NS } else { POLL_WAIT_HIDDEN_NS }
+            let now_wait = std.perf.now_ns()
+            let _ = reap_expired_pending(mut poll, mut pending, now_wait)
+            let timeout_ns = next_poll_timeout_ns(state.visible, pending, now_wait)
             let waited = try {
                 let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))?
                 true
@@ -1831,12 +1962,14 @@ priv fn run_server_loop(
             }
             if !waited { break }
 
+            let now_ev = std.perf.now_ns()
             let ipc_cmds: Vec<IpcCmd> = []
             let ui_disconnected = false
 
             for i in 0..ready.len() {
                 let ev = ready[i]
                 if ev.token.raw == LISTENER_TOKEN {
+                    let _ = reap_expired_pending(mut poll, mut pending, now_ev)
                     loop {
                         let next_fd: Option<std.os.Fd> = try {
                             .Some(std.sys.Net.accept_nonblocking(listener)?)
@@ -1846,10 +1979,14 @@ priv fn run_server_loop(
                         match move next_fd {
                             .None => break
                             .Some(fd) => {
+                                if !can_accept_pending(pending.len()) {
+                                    close_fd(move fd)
+                                    continue
+                                }
                                 let raw = fd.borrow().raw_fd()
                                 let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { std.sys.IoError { .. } => () }
                                 if poll_watch_fd(mut poll, raw, std.sys.Interest.of(.Readable)) {
-                                    pending.push_linear(PendingClient { raw, fd: move fd, conn: LineConn {} })
+                                    pending.push_linear(PendingClient { raw, fd: move fd, conn: LineConn {}, deadline_ns: now_ev + PENDING_TIMEOUT_NS })
                                 } else {
                                     close_fd(move fd)
                                 }
@@ -1863,7 +2000,7 @@ priv fn run_server_loop(
                 let is_ui = ui_clients.len() > 0u64 && ui_clients.view_linear()[0].raw == raw
                 if is_ui {
                     let .Some(cl) = (try { .Some(ui_clients.pop_linear()?) } catch { std.NotFound {} => .None }) else { continue }
-                    let UiClient { raw: uraw, fd, conn } = move cl
+                    let UiClient { raw: uraw, fd, conn, pending_frame, has_pending_frame } = move cl
                     if ev.error {
                         std.sys.Poll.deregister(mut poll, uraw) ?? ()
                         close_fd(move fd)
@@ -1872,7 +2009,7 @@ priv fn run_server_loop(
                     }
                     let alive = true
                     if ev.writable {
-                        if !flush_conn_outbox(mut poll, fd, uraw, mut conn, true) {
+                        if !flush_ui_client_outbox(mut poll, fd, uraw, mut conn, mut pending_frame, mut has_pending_frame) {
                             alive = false
                         }
                     }
@@ -1904,7 +2041,7 @@ priv fn run_server_loop(
                         alive = false
                     }
                     if alive {
-                        ui_clients.push_linear(UiClient { raw: uraw, fd: move fd, conn: move conn })
+                        ui_clients.push_linear(UiClient { raw: uraw, fd: move fd, conn: move conn, pending_frame, has_pending_frame })
                     } else {
                         std.sys.Poll.deregister(mut poll, uraw) ?? ()
                         close_fd(move fd)
@@ -1914,7 +2051,7 @@ priv fn run_server_loop(
                 }
 
                 let .Some(pcl) = take_pending_client(mut pending, raw) else { continue }
-                let PendingClient { raw: praw, fd, conn, closing } = move pcl
+                let PendingClient { raw: praw, fd, conn, closing, deadline_ns } = move pcl
                 if ev.error {
                     std.sys.Poll.deregister(mut poll, praw) ?? ()
                     close_fd(move fd)
@@ -1922,7 +2059,7 @@ priv fn run_server_loop(
                 }
                 if closing {
                     if ev.writable && flush_conn_outbox(mut poll, fd, praw, mut conn, false) && conn.outbox.len() > 0u64 {
-                        pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: true })
+                        pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: true, deadline_ns })
                     } else {
                         std.sys.Poll.deregister(mut poll, praw) ?? ()
                         close_fd(move fd)
@@ -1938,7 +2075,7 @@ priv fn run_server_loop(
                                     std.sys.Poll.deregister(mut poll, praw) ?? ()
                                     close_fd(move fd)
                                 } else {
-                                    pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: false })
+                                    pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: false, deadline_ns })
                                 }
                             } else {
                                 let first = lines[0]
@@ -1959,7 +2096,9 @@ priv fn run_server_loop(
                                         ui_dirty = true
                                         ui_set_query = true
                                     } else {
-                                        let _ = send_ui_line_now(mut poll, mut ui_clients, serialize_ui_cmd("hide"))
+                                        if send_ui_line_now(mut poll, mut ui_clients, serialize_ui_cmd("hide"), false) is .Disconnected {
+                                            ui_disconnected = true
+                                        }
                                     }
                                 } else {
                                     // Transient CLI IPC command: acknowledge all complete lines and close cleanly.
@@ -1970,7 +2109,7 @@ priv fn run_server_loop(
                                     }
                                     line_conn_push_line(mut conn, "ok")
                                     if flush_conn_outbox(mut poll, fd, praw, mut conn, false) && conn.outbox.len() > 0u64 {
-                                        pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: true })
+                                        pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: true, deadline_ns: now_ev + PENDING_TIMEOUT_NS })
                                     } else {
                                         std.sys.Poll.deregister(mut poll, praw) ?? ()
                                         close_fd(move fd)
@@ -1980,7 +2119,7 @@ priv fn run_server_loop(
                         }
                         .Blocked => {
                             if poll_watch_fd(mut poll, praw, std.sys.Interest.of(.Readable)) {
-                                pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: false })
+                                pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: false, deadline_ns })
                             } else {
                                 std.sys.Poll.deregister(mut poll, praw) ?? ()
                                 close_fd(move fd)
@@ -1995,7 +2134,7 @@ priv fn run_server_loop(
                     std.sys.Poll.deregister(mut poll, praw) ?? ()
                     close_fd(move fd)
                 } else {
-                    pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: false })
+                    pending.push_linear(PendingClient { raw: praw, fd: move fd, conn: move conn, closing: false, deadline_ns })
                 }
             }
 
@@ -2012,25 +2151,49 @@ priv fn run_server_loop(
                             if state.scope == scope {
                                 state.hide_requested = true
                             } else {
-                                let (d, sq) = switch_visible_scope(mut poll, mut ui_clients, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
+                                let (d, sq, disc) = switch_visible_scope(mut poll, mut ui_clients, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
+                                if disc {
+                                    handle_ui_disconnect(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
+                                    ui_dirty = false
+                                    ui_set_query = false
+                                } else {
+                                    ui_dirty = d
+                                    ui_set_query = sq
+                                }
+                            }
+                        } else {
+                            let (d, sq, disc) = show_daemon_panel(mut poll, mut ui_clients, mut ui_children, sock_path, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
+                            if disc {
+                                handle_ui_disconnect(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
+                                ui_dirty = false
+                                ui_set_query = false
+                            } else {
                                 ui_dirty = d
                                 ui_set_query = sq
                             }
-                        } else {
-                            let (d, sq) = show_daemon_panel(mut poll, mut ui_clients, mut ui_children, sock_path, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
-                            ui_dirty = d
-                            ui_set_query = sq
                         }
                     }
                     .Show { scope, hints } => {
                         if !state.visible {
-                            let (d, sq) = show_daemon_panel(mut poll, mut ui_clients, mut ui_children, sock_path, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
-                            ui_dirty = d
-                            ui_set_query = sq
+                            let (d, sq, disc) = show_daemon_panel(mut poll, mut ui_clients, mut ui_children, sock_path, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
+                            if disc {
+                                handle_ui_disconnect(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
+                                ui_dirty = false
+                                ui_set_query = false
+                            } else {
+                                ui_dirty = d
+                                ui_set_query = sq
+                            }
                         } else {
-                            let (d, sq) = switch_visible_scope(mut poll, mut ui_clients, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
-                            ui_dirty = d
-                            ui_set_query = sq
+                            let (d, sq, disc) = switch_visible_scope(mut poll, mut ui_clients, mut pop, req_ch, res_ch, latest_gen, mut state, scope, hints)
+                            if disc {
+                                handle_ui_disconnect(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
+                                ui_dirty = false
+                                ui_set_query = false
+                            } else {
+                                ui_dirty = d
+                                ui_set_query = sq
+                            }
                         }
                     }
                     .Hide => {
@@ -2052,9 +2215,24 @@ priv fn run_server_loop(
 
             if state.quit_requested { break }
 
+            // Reap a spawned UI process that exited before completing `ui_hello` so neither
+            // standalone nor daemon loops at 16ms indefinitely.
+            if ui_clients.len() == 0u64 {
+                let alive = ui_child_alive(mut ui_children)
+                if !alive && (!state.daemon_mode || state.visible) {
+                    if !state.daemon_mode {
+                        exit_code = 2u8
+                    }
+                    handle_ui_disconnect(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
+                    ui_dirty = false
+                    ui_set_query = false
+                    if state.quit_requested { break }
+                }
+            }
+
             if state.hide_requested {
                 if !state.daemon_mode { break }
-                hide_daemon_panel(mut poll, mut ui_clients, mut pop, latest_gen, dns_gen, mut state)
+                hide_daemon_panel(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
                 ui_dirty = false
                 ui_set_query = false
                 continue
@@ -2070,13 +2248,17 @@ priv fn run_server_loop(
                     ui_dirty = true
                 }
                 if ui_dirty && ui_clients.len() > 0u64 {
-                    if push_current_frame(mut poll, mut ui_clients, mut state, popout_val, ui_set_query) {
-                        ui_dirty = false
-                        ui_set_query = false
-                    } else {
-                        handle_ui_disconnect(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
-                        ui_dirty = false
-                        ui_set_query = false
+                    match push_current_frame(mut poll, mut ui_clients, mut state, popout_val, ui_set_query) {
+                        .Sent => {
+                            ui_dirty = false
+                            ui_set_query = false
+                        }
+                        .Disconnected => {
+                            handle_ui_disconnect(mut poll, mut ui_clients, mut ui_children, mut pop, latest_gen, dns_gen, mut state)
+                            ui_dirty = false
+                            ui_set_query = false
+                        }
+                        .NoClient => ()
                     }
                 }
             } else {
@@ -2116,7 +2298,7 @@ priv fn run_server_loop(
     std.sync.Channel.release(move res_ch)
     std.sync.Channel.release(move dns_req_ch)
     std.sync.Channel.release(move dns_res_ch)
-    0u8
+    exit_code
 }
 
 // ── Standalone One-Shot Mode (`hemorrhagic`) ─────────────────────────────────
@@ -2883,5 +3065,139 @@ test "apply_ui_event handles Query, jk chord, Shell DrillIn, ClearQuery, Up reca
         st.hint_mode = false
         let (cq2, _) = apply_ui_event(mut st, .Quit)
         assert cq2 && st.hide_requested
+    }
+}
+
+test "line_conn_queue_bounded, pending cap, timeout clamp, and send_ui_line_now coalescing/cap" {
+    let conn = LineConn {}
+    assert line_conn_queue_bounded(mut conn, "abcd", 5u64)
+    assert conn.outbox.len() == 5u64
+    // Overflow must reject without mutating outbox
+    assert !line_conn_queue_bounded(mut conn, "x", 5u64)
+    assert conn.outbox.len() == 5u64
+    // Single line larger than max_outbox must reject cleanly without underflow
+    let c2 = LineConn {}
+    assert !line_conn_queue_bounded(mut c2, "12345", 5u64)
+    assert c2.outbox.len() == 0u64
+
+    assert can_accept_pending(0u64)
+    assert can_accept_pending(MAX_PENDING_CLIENTS - 1u64)
+    assert !can_accept_pending(MAX_PENDING_CLIENTS)
+
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+
+        // Pending timeout & expiry
+        let (p_exp_a, p_exp_b) = std.sys.Unix.pair_nonblocking()?
+        let (p_live_a, p_live_b) = match move (try std.sys.Unix.pair_nonblocking()) {
+            .Ok((a, b)) => (move a, move b)
+            .Err(err) => {
+                close_fd(move p_exp_a)
+                close_fd(move p_exp_b)
+                fail err
+            }
+        }
+        let (ua, ub) = match move (try std.sys.Unix.pair_nonblocking()) {
+            .Ok((a, b)) => (move a, move b)
+            .Err(err) => {
+                close_fd(move p_exp_a)
+                close_fd(move p_exp_b)
+                close_fd(move p_live_a)
+                close_fd(move p_live_b)
+                fail err
+            }
+        }
+        let exp_raw = p_exp_a.borrow().raw_fd()
+        let live_raw = p_live_a.borrow().raw_fd()
+        assert poll_watch_fd(mut poll, exp_raw, std.sys.Interest.of(.Readable))
+        assert poll_watch_fd(mut poll, live_raw, std.sys.Interest.of(.Readable))
+        let pending: Vec<PendingClient> = Vec.new_linear<PendingClient>()
+        pending.push_linear(PendingClient { raw: exp_raw, fd: move p_exp_a, conn: LineConn {}, deadline_ns: 1000u64 })
+        pending.push_linear(PendingClient { raw: live_raw, fd: move p_live_a, conn: LineConn {}, deadline_ns: 500000000u64 })
+        assert next_poll_timeout_ns(false, pending, 100000000u64) == POLL_WAIT_VISIBLE_NS
+        assert next_poll_timeout_ns(false, pending, 0u64) == POLL_WAIT_VISIBLE_NS
+        assert reap_expired_pending(mut poll, mut pending, 1000u64) == 1u64
+        assert pending.len() == 1u64
+        assert next_poll_timeout_ns(false, pending, 100000000u64) == 400000000u64
+        close_all_pending(move pending)
+        close_fd(move p_exp_b)
+        close_fd(move p_live_b)
+
+        // Frame coalescing when outbox is non-empty (no growth in outbox, keeps latest frame)
+        let uraw = ua.borrow().raw_fd()
+        assert poll_watch_fd(mut poll, uraw, std.sys.Interest.of(.Readable))
+        let seeded = LineConn {}
+        seeded.outbox.push_str("partial")
+        let uis: Vec<UiClient> = Vec.new_linear<UiClient>()
+        uis.push_linear(UiClient { raw: uraw, fd: move ua, conn: move seeded })
+        assert send_ui_line_now(mut poll, mut uis, "{\"t\":\"frame\",\"n\":1}", true) is .Sent
+        assert send_ui_line_now(mut poll, mut uis, "{\"t\":\"frame\",\"n\":2}", true) is .Sent
+        assert uis.len() == 1u64
+        assert uis.view_linear()[0].conn.outbox.len() == 7u64
+        assert uis.view_linear()[0].has_pending_frame
+        assert uis.view_linear()[0].pending_frame == "{\"t\":\"frame\",\"n\":2}"
+        // Oversized frame/control pushing past MAX_UI_OUTBOX returns Disconnected & closes client
+        let big = Vec.filled<u8>(MAX_UI_OUTBOX, 65u8)
+        let big_str = std.text.from_utf8(big) catch { std.Malformed { .. } => "" }
+        assert send_ui_line_now(mut poll, mut uis, big_str, false) is .Disconnected
+        assert uis.len() == 0u64
+        close_all_ui_clients(move uis)
+        close_fd(move ub)
+    }
+}
+
+test "switch_visible_scope and show_daemon_panel report Disconnected on dead peer socket" {
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+
+        let (ua, ub) = std.sys.Unix.pair_nonblocking()?
+        let (ua2, ub2) = match move (try std.sys.Unix.pair_nonblocking()) {
+            .Ok((a, b)) => (move a, move b)
+            .Err(err) => {
+                close_fd(move ua)
+                close_fd(move ub)
+                fail err
+            }
+        }
+        let uraw = ua.borrow().raw_fd()
+        assert poll_watch_fd(mut poll, uraw, std.sys.Interest.of(.Readable))
+        // Close peer before send to simulate UI dying before epoll reports hangup
+        close_fd(move ub)
+
+        let uis: Vec<UiClient> = Vec.new_linear<UiClient>()
+        uis.push_linear(UiClient { raw: uraw, fd: move ua, conn: LineConn {} })
+        let children: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+        let pop = make_headless_popout()
+        let req_ch = std.sync.Channel.unbounded<PreviewReq>()
+        let res_ch = std.sync.Channel.unbounded<PreviewRes>()
+        let latest_gen = std.sync.Atomic.new(0u64)
+        let dns_gen = std.sync.Atomic.new(0u64)
+        let st = AppState {
+            pal: Palette {}
+            idx: Index { home: "/tmp" }
+            matcher: fuzzy.Matcher.new(.Insensitive)
+            scope: .Unified
+            visible: true
+            daemon_mode: true
+        }
+
+        let (_, _, disc) = switch_visible_scope(mut poll, mut uis, mut pop, req_ch, res_ch, latest_gen, mut st, .Windows, false)
+        assert disc && uis.len() == 0u64
+        handle_ui_disconnect(mut poll, mut uis, mut children, mut pop, latest_gen, dns_gen, mut st)
+        assert !st.visible
+
+        let uraw2 = ua2.borrow().raw_fd()
+        assert poll_watch_fd(mut poll, uraw2, std.sys.Interest.of(.Readable))
+        close_fd(move ub2)
+        uis.push_linear(UiClient { raw: uraw2, fd: move ua2, conn: LineConn {} })
+        assert push_current_frame(mut poll, mut uis, mut st, .None, true) is .Disconnected && uis.len() == 0u64
+        close_all_ui_clients(move uis)
+        drain_ui_children(move children)
+        std.sync.Channel.close(req_ch)
+        std.sync.Channel.close(res_ch)
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move res_ch)
     }
 }
