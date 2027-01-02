@@ -2,29 +2,45 @@ namespace hemorrhagic
 
 // Minimal opaque matte palette loaded from Lumin's `colors.ini`.
 // Zero glassmorphism/blur; clean charcoal ground with subtle accent selection.
-@derive(Copy)
-pub struct Palette {
-    pub light: bool = false
-    pub bg: ui.Color = ui.Color.srgb(20u8, 20u8, 22u8, 1.0)
-    pub bar_bg: ui.Color = ui.Color.srgb(28u8, 28u8, 31u8, 1.0)
-    pub surface: ui.Color = ui.Color.srgb(30u8, 30u8, 33u8, 1.0)
-    pub row_sel: ui.Color = ui.Color.srgb(40u8, 40u8, 44u8, 1.0)
-    pub fg: ui.Color = ui.Color.srgb(235u8, 232u8, 224u8, 1.0)
-    pub muted: ui.Color = ui.Color.srgb(142u8, 140u8, 136u8, 1.0)
-    pub faint: ui.Color = ui.Color.srgb(94u8, 92u8, 90u8, 1.0)
-    pub border: ui.Color = ui.Color.srgb(40u8, 40u8, 44u8, 1.0)
-    pub border_hi: ui.Color = ui.Color.srgb(52u8, 52u8, 56u8, 1.0)
-    pub accent: ui.Color = ui.Color.srgb(250u8, 189u8, 47u8, 1.0)
-    pub secondary: ui.Color = ui.Color.srgb(142u8, 192u8, 124u8, 1.0)
-    pub warm: ui.Color = ui.Color.srgb(250u8, 131u8, 49u8, 1.0)
-    pub alert: ui.Color = ui.Color.srgb(251u8, 73u8, 52u8, 1.0)
-}
-
 @derive(Copy, Eq)
 pub struct Rgb {
     pub r: u8
     pub g: u8
     pub b: u8
+}
+
+@derive(Copy)
+pub struct Palette {
+    pub light: bool = false
+    pub bg: Rgb = Rgb { r: 20u8, g: 20u8, b: 22u8 }
+    pub bar_bg: Rgb = Rgb { r: 28u8, g: 28u8, b: 31u8 }
+    pub surface: Rgb = Rgb { r: 30u8, g: 30u8, b: 33u8 }
+    pub row_sel: Rgb = Rgb { r: 40u8, g: 40u8, b: 44u8 }
+    pub fg: Rgb = Rgb { r: 235u8, g: 232u8, b: 224u8 }
+    pub muted: Rgb = Rgb { r: 142u8, g: 140u8, b: 136u8 }
+    pub faint: Rgb = Rgb { r: 94u8, g: 92u8, b: 90u8 }
+    pub border: Rgb = Rgb { r: 40u8, g: 40u8, b: 44u8 }
+    pub border_hi: Rgb = Rgb { r: 52u8, g: 52u8, b: 56u8 }
+    pub accent: Rgb = Rgb { r: 250u8, g: 189u8, b: 47u8 }
+    pub secondary: Rgb = Rgb { r: 142u8, g: 192u8, b: 124u8 }
+    pub warm: Rgb = Rgb { r: 250u8, g: 131u8, b: 49u8 }
+    pub alert: Rgb = Rgb { r: 251u8, g: 73u8, b: 52u8 }
+}
+
+pub fn rgb_to_hex(c: Rgb) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte(35u8) // '#'
+    out.push_byte(hex[(c.r >> 4u8).to_u64()])
+    out.push_byte(hex[(c.r & 15u8).to_u64()])
+    out.push_byte(hex[(c.g >> 4u8).to_u64()])
+    out.push_byte(hex[(c.g & 15u8).to_u64()])
+    out.push_byte(hex[(c.b >> 4u8).to_u64()])
+    out.push_byte(hex[(c.b & 15u8).to_u64()])
+    out.to_str() catch { std.Malformed { .. } => "#000000" }
 }
 
 priv fn hex_nibble(c: u8) -> Option<u8> {
@@ -65,10 +81,6 @@ priv fn rgb_luminance(c: Rgb) -> f32 {
     0.2126 * (c.r.to_f32() / 255.0)
         + 0.7152 * (c.g.to_f32() / 255.0)
         + 0.0722 * (c.b.to_f32() / 255.0)
-}
-
-priv fn to_color(c: Rgb, alpha: f32) -> ui.Color {
-    ui.Color.srgb(c.r, c.g, c.b, alpha)
 }
 
 pub fn parse_colors_ini(ini: str, mode_hint: str) -> Palette {
@@ -142,19 +154,19 @@ pub fn parse_colors_ini(ini: str, mode_hint: str) -> Palette {
 
     Palette {
         light
-        bg: to_color(base_bg, 1.0)
-        bar_bg: to_color(bar_bg, 1.0)
-        surface: to_color(surface, 1.0)
-        row_sel: to_color(row_sel, 1.0)
-        fg: to_color(fg, 1.0)
-        muted: to_color(muted, 1.0)
-        faint: to_color(faint, 1.0)
-        border: to_color(border, 1.0)
-        border_hi: to_color(border_hi, 1.0)
-        accent: to_color(primary, 1.0)
-        secondary: to_color(secondary, 1.0)
-        warm: to_color(warm, 1.0)
-        alert: to_color(alert, 1.0)
+        bg: base_bg
+        bar_bg
+        surface
+        row_sel
+        fg
+        muted
+        faint
+        border
+        border_hi
+        accent: primary
+        secondary
+        warm
+        alert
     }
 }
 
@@ -175,7 +187,10 @@ pub fn load_palette(home: str) -> Palette needs { std.sys.Fs } {
 test "parse_colors_ini handles dark and light palettes" {
     let dark = parse_colors_ini("background-alt = #3c3836\nforeground = #ebdbb2\nprimary = #fabd2f\nsecondary = #8ec07c\nalert = #fb4934\n", "dark")
     assert !dark.light
+    assert dark.accent.r == 250u8 && dark.accent.g == 189u8 && dark.accent.b == 47u8
     let light = parse_colors_ini("background = #f5f5f5\nforeground = #1a1a1a\nprimary = #2563eb\n", "light")
     assert light.light
     assert parse_hex_rgb("#fabd2f") is .Some(Rgb { r: 250u8, g: 189u8, b: 47u8 })
+    assert rgb_to_hex(Rgb { r: 250u8, g: 189u8, b: 47u8 }) == "#fabd2f"
+    assert rgb_to_hex(Rgb { r: 0u8, g: 15u8, b: 255u8 }) == "#000fff"
 }

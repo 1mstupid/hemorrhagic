@@ -26,6 +26,12 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
 
+priv fn valid_rgba_cache_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.len == ICON_RGBA_BYTES
+}
+
 priv fn fnv1a_hex(s: str) -> str {
     let h: u64 = std.hash.FNV_BASIS
     for i in 0..s.len() {
@@ -162,7 +168,7 @@ pub fn resolve_icon_path(icon_name: str, home: str, light: bool) -> str needs { 
     ""
 }
 
-priv fn rasterize_icon_to_rgba(src_path: str, tmp_rgba: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Process } {
+priv fn rasterize_icon_file(src_path: str, tmp_rgba: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let src = if src_path.contains("[") || src_path.contains("]") { src_path.clone() } else { "${src_path}[0]" }
     let geom = "${ICON_PX}x${ICON_PX}"
     let cmd = std.sys.Command {
@@ -190,11 +196,17 @@ priv fn rasterize_icon_to_rgba(src_path: str, tmp_rgba: str) -> Option<std.bytes
         std.sys.IoError { .. } => false
         std.sys.Nonzero { .. } => false
     }
-    if !ok {
+    if !ok || !valid_rgba_cache_file(tmp_rgba) {
         let _ = try { std.sys.Fs.remove(tmp_rgba)? } catch { std.sys.IoError { .. } => () }
+        return false
+    }
+    true
+}
+
+priv fn rasterize_icon_to_rgba(src_path: str, tmp_rgba: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Process } {
+    if !rasterize_icon_file(src_path, tmp_rgba) {
         return .None
     }
-
     let bytes = std.sys.Fs.read_regular_bounded(tmp_rgba, ICON_RGBA_BYTES + 16u64) catch {
         std.sys.IoError { .. } => {
             let _ = try { std.sys.Fs.remove(tmp_rgba)? } catch { std.sys.IoError { .. } => () }
@@ -208,12 +220,40 @@ priv fn rasterize_icon_to_rgba(src_path: str, tmp_rgba: str) -> Option<std.bytes
     .Some(move bytes)
 }
 
-// Decodes (or loads from `~/.cache/hemorrhagic/icons/<hash>.rgba`) a crisp `44×44` RGBA icon.
-pub fn load_or_decode_icon_rgba(src_path: str, home: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Process } {
-    if src_path.is_empty() { return .None }
+priv fn icon_cache_paths(src_path: str, home: str) -> (str, str, str) {
     let key_hash = fnv1a_hex("v1:${ICON_PX}:${src_path}")
     let cache_dir = if !home.is_empty() { icon_cache_dir(home) } else { "" }
     let cache_file = if !cache_dir.is_empty() { "${cache_dir}/${key_hash}.rgba" } else { "" }
+    (key_hash, cache_dir, cache_file)
+}
+
+// Ensures `~/.cache/hemorrhagic/icons/<hash>.rgba` contains a crisp `44×44` straight RGBA icon,
+// returning its disk path (without reading pixel payloads into Blood heap on valid cache hits).
+pub fn ensure_icon_rgba_path(src_path: str, home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if src_path.is_empty() || home.is_empty() { return "" }
+    let (key_hash, cache_dir, cache_file) = icon_cache_paths(src_path, home)
+    if valid_rgba_cache_file(cache_file) {
+        return cache_file
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)? } catch { std.sys.IoError { .. } => () }
+    let tmp = "${cache_dir}/${key_hash}.tmp"
+    if !rasterize_icon_file(src_path, tmp) { return "" }
+    let moved = try {
+        std.sys.Fs.rename(tmp, cache_file)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if moved { return cache_file }
+    let _ = try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => () }
+    ""
+}
+
+// Decodes (or loads from `~/.cache/hemorrhagic/icons/<hash>.rgba`) a crisp `44×44` RGBA icon.
+pub fn load_or_decode_icon_rgba(src_path: str, home: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Process } {
+    if src_path.is_empty() { return .None }
+    let (key_hash, cache_dir, cache_file) = icon_cache_paths(src_path, home)
 
     if !cache_file.is_empty() && file_exists(cache_file) {
         let cached = std.sys.Fs.read_regular_bounded(cache_file, ICON_RGBA_BYTES + 16u64) catch {
@@ -281,15 +321,59 @@ priv fn fetch_favicon_http(fav_url: str, dst_img: str) -> bool needs { std.sys.F
     }
 }
 
+priv fn favicon_cache_paths(key: str, home: str) -> (str, str, str) {
+    let key_hash = fnv1a_hex("v1:fav:${ICON_PX}:${key}")
+    let cache_dir = if !home.is_empty() { icon_cache_dir(home) } else { "" }
+    let cache_file = if !cache_dir.is_empty() { "${cache_dir}/fav-${key_hash}.rgba" } else { "" }
+    (key_hash, cache_dir, cache_file)
+}
+
+priv fn fetch_favicon_tmp_img(home: str, fav_url: str, page_url: str, dom: str, tmp_img: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if extract_helium_favicon(home, fav_url, page_url, dom, tmp_img) {
+        return true
+    }
+    fetch_favicon_http(fav_url, tmp_img)
+}
+
+// Ensures `~/.cache/hemorrhagic/icons/fav-<hash>.rgba` contains a `44×44` straight RGBA favicon,
+// returning its disk path (without reading pixel payloads into Blood heap on valid cache hits).
+pub fn ensure_favicon_rgba_path(key: str, fav_url: str, page_url: str, dom: str, home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if key.is_empty() || home.is_empty() { return "" }
+    let (key_hash, cache_dir, cache_file) = favicon_cache_paths(key, home)
+    if valid_rgba_cache_file(cache_file) {
+        return cache_file
+    }
+
+    let tmp_img = "/tmp/hemorrhagic-fav-${key_hash}.img"
+    if !fetch_favicon_tmp_img(home, fav_url, page_url, dom, tmp_img) {
+        let _ = try { std.sys.Fs.remove(tmp_img)? } catch { std.sys.IoError { .. } => () }
+        return ""
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)? } catch { std.sys.IoError { .. } => () }
+    let tmp_rgba = "${cache_dir}/fav-${key_hash}.tmp"
+    let ok = rasterize_icon_file(tmp_img, tmp_rgba)
+    let _ = try { std.sys.Fs.remove(tmp_img)? } catch { std.sys.IoError { .. } => () }
+    if !ok { return "" }
+
+    let moved = try {
+        std.sys.Fs.rename(tmp_rgba, cache_file)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if moved { return cache_file }
+    let _ = try { std.sys.Fs.remove(tmp_rgba)? } catch { std.sys.IoError { .. } => () }
+    ""
+}
+
 // Resolves a cached `44×44` RGBA favicon for a live Tab or Bookmark:
 //   1. Disk cache hit (`~/.cache/hemorrhagic/icons/fav-<hash>.rgba`, <0.05 ms)
 //   2. Local read-only Helium `Favicons` SQLite DB (zero network, offline & localhost)
 //   3. `curl` fallback on CDP `faviconUrl` for newly opened tabs
 pub fn load_or_fetch_favicon_rgba(cache_key: str, fav_url: str, page_url: str, dom: str, home: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Process } {
     if cache_key.is_empty() { return .None }
-    let key_hash = fnv1a_hex("v1:fav:${ICON_PX}:${cache_key}")
-    let cache_dir = if !home.is_empty() { icon_cache_dir(home) } else { "" }
-    let cache_file = if !cache_dir.is_empty() { "${cache_dir}/fav-${key_hash}.rgba" } else { "" }
+    let (key_hash, cache_dir, cache_file) = favicon_cache_paths(cache_key, home)
 
     if !cache_file.is_empty() && file_exists(cache_file) {
         let cached = std.sys.Fs.read_regular_bounded(cache_file, ICON_RGBA_BYTES + 16u64) catch {
@@ -301,11 +385,7 @@ pub fn load_or_fetch_favicon_rgba(cache_key: str, fav_url: str, page_url: str, d
     }
 
     let tmp_img = "/tmp/hemorrhagic-fav-${key_hash}.img"
-    let got_img = extract_helium_favicon(home, fav_url, page_url, dom, tmp_img)
-    if !got_img {
-        got_img = fetch_favicon_http(fav_url, tmp_img)
-    }
-    if !got_img {
+    if !fetch_favicon_tmp_img(home, fav_url, page_url, dom, tmp_img) {
         let _ = try { std.sys.Fs.remove(tmp_img)? } catch { std.sys.IoError { .. } => () }
         return .None
     }
@@ -431,4 +511,43 @@ test "fnv1a_hex is deterministic and resolve_entry_icon_name maps window classes
     let bmk = make_entry(.Bookmark, "NixOS", "nixos.org", "https://nixos.org", "nixos.org", "NixOS", false, 0u64, false)
     let (bk, bfu, bpu, bdom) = entry_favicon_spec(bmk)
     assert bk == "fav:nixos.org" && bfu.is_empty() && bpu == "https://nixos.org" && bdom == "nixos.org"
+}
+
+test "ensure_icon_rgba_path and ensure_favicon_rgba_path return cached 7744-byte paths and reject invalid inputs" {
+    provide { std.sys.SystemProcess, std.sys.MemFs } {
+        let home = "/memhome"
+        let cache_dir = "${home}/.cache/hemorrhagic/icons"
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        assert ensure_icon_rgba_path("", home) == ""
+        assert ensure_icon_rgba_path("/some/icon.png", "") == ""
+        assert ensure_favicon_rgba_path("", "", "", "", home) == ""
+
+        let src = "/usr/share/icons/test.png"
+        let icon_hash = fnv1a_hex("v1:${ICON_PX}:${src}")
+        let icon_path = "${cache_dir}/${icon_hash}.rgba"
+        let good_bytes = Vec.filled<u8>(ICON_RGBA_BYTES, 42u8)
+        std.sys.Fs.write(icon_path, good_bytes)?
+        assert ensure_icon_rgba_path(src, home) == icon_path
+
+        // Truncated cache file must not be treated as a valid cache hit.
+        let bad_src = "/usr/share/icons/bad.png"
+        let bad_hash = fnv1a_hex("v1:${ICON_PX}:${bad_src}")
+        let bad_path = "${cache_dir}/${bad_hash}.rgba"
+        std.sys.Fs.write(bad_path, Vec.filled<u8>(100u64, 1u8))?
+        assert ensure_icon_rgba_path(bad_src, home) == ""
+
+        let fav_key = "fav:nixos.org"
+        let fav_hash = fnv1a_hex("v1:fav:${ICON_PX}:${fav_key}")
+        let fav_path = "${cache_dir}/fav-${fav_hash}.rgba"
+        std.sys.Fs.write(fav_path, Vec.filled<u8>(ICON_RGBA_BYTES, 99u8))?
+        assert ensure_favicon_rgba_path(fav_key, "", "https://nixos.org", "nixos.org", home) == fav_path
+
+        // Truncated favicon cache file must not be treated as a valid cache hit.
+        let bad_fav_key = "fav:bad.example"
+        let bad_fav_hash = fnv1a_hex("v1:fav:${ICON_PX}:${bad_fav_key}")
+        let bad_fav_path = "${cache_dir}/fav-${bad_fav_hash}.rgba"
+        std.sys.Fs.write(bad_fav_path, Vec.filled<u8>(100u64, 1u8))?
+        assert ensure_favicon_rgba_path(bad_fav_key, "", "", "", home) == ""
+    }
 }

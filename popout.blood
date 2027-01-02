@@ -178,11 +178,11 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
         pad: ui.Insets { left: POPOUT_PAD_X, top: SHADOW_TOP, right: POPOUT_PAD_X, bottom: 34.0, specified: true }
     })
     let card_style = v.style(ui.Style {
-        bg: .Some(p.bg)
+        bg: .Some(rgb_to_ui_color(p.bg))
         radius: 24.0
         corners: .Rounded
         border_w: 1.0
-        border: .Some(p.border)
+        border: .Some(rgb_to_ui_color(p.border))
         pad: ui.Insets.all(8.0)
         clip_children: true
         shadow_blur: 10.0
@@ -190,28 +190,28 @@ priv fn draw_popout(st: PopoutViewState, mut v: ui.View<PopMsg>) {
         shadow_alpha: if p.light { 0.14 } else { 0.42 }
     })
     let frame_style = v.style(ui.Style {
-        bg: .Some(p.bar_bg)
+        bg: .Some(rgb_to_ui_color(p.bar_bg))
         radius: 16.0
         corners: .Rounded
         clip_children: true
     })
     let text_well_style = v.style(ui.Style {
-        bg: .Some(p.bar_bg)
+        bg: .Some(rgb_to_ui_color(p.bar_bg))
         radius: 16.0
         corners: .Rounded
         pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true }
         clip_children: true
     })
     let body_style = v.style(ui.Style {
-        color: .Some(p.fg)
+        color: .Some(rgb_to_ui_color(p.fg))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG }
     })
     let title_style = v.style(ui.Style {
-        color: .Some(p.fg)
+        color: .Some(rgb_to_ui_color(p.fg))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_MED }
     })
     let dims_style = v.style(ui.Style {
-        color: .Some(p.muted)
+        color: .Some(rgb_to_ui_color(p.muted))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG, tabular_digits: true }
     })
     let meta_row_style = v.style(ui.Style {

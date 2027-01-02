@@ -623,6 +623,10 @@ pub fn should_show_inline_sections(panel_open: bool, eff_mode: QueryMode, eff_te
     panel_open && (eff_mode is .Unified) && !eff_term.is_empty()
 }
 
+pub fn rgb_to_ui_color(c: Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
 priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     let p = s.pal
     let (eff_mode, eff_term) = resolve_mode(s.scope, s.query)
@@ -642,11 +646,11 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     // unfurling smoothly into a matching `24px`-radius card when results open.
     let shell_style = if panel_open {
         v.style(ui.Style {
-            bg: .Some(p.bg)
+            bg: .Some(rgb_to_ui_color(p.bg))
             radius: 24.0
             corners: .Rounded
             border_w: 1.0
-            border: .Some(p.border)
+            border: .Some(rgb_to_ui_color(p.border))
             pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 8.0, specified: true }
             clip_children: true
             shadow_blur: 10.0
@@ -655,10 +659,10 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         })
     } else {
         v.style(ui.Style {
-            bg: .Some(p.bg)
+            bg: .Some(rgb_to_ui_color(p.bg))
             corners: .Capsule
             border_w: 1.0
-            border: .Some(p.border)
+            border: .Some(rgb_to_ui_color(p.border))
             pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true }
             clip_children: true
             shadow_blur: 10.0
@@ -674,22 +678,22 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         clip_children: true
     })
     let search_icon = v.style(ui.Style {
-        color: .Some(p.faint)
+        color: .Some(rgb_to_ui_color(p.faint))
         font: ui.Font { size_pt: FONT_PT_ICON, face: FACE_REG }
     })
     let field_style = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         border_w: 0.0
-        color: .Some(p.fg)
-        caret_ink: .Some(p.accent)
+        color: .Some(rgb_to_ui_color(p.fg))
+        caret_ink: .Some(rgb_to_ui_color(p.accent))
         font: ui.Font { size_pt: FONT_PT_BODY, face: FACE_MED }
     })
     let hint_pill_txt = v.style(ui.Style {
-        color: .Some(p.accent)
+        color: .Some(rgb_to_ui_color(p.accent))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_SEMI }
     })
     let status_txt = v.style(ui.Style {
-        color: .Some(p.secondary)
+        color: .Some(rgb_to_ui_color(p.secondary))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_MED }
     })
 
@@ -702,59 +706,59 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
         pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 2.0, specified: true }
     })
     let sec_style = v.style(ui.Style {
-        color: .Some(p.muted)
+        color: .Some(rgb_to_ui_color(p.muted))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_MED }
     })
 
     // Pill selection highlights matching the floating pill aesthetic (concentric with 24px card).
     let row_sel_style = v.style(ui.Style {
-        bg: .Some(p.row_sel)
+        bg: .Some(rgb_to_ui_color(p.row_sel))
         corners: .Capsule
         pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
     let row_idle_style = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(p.surface)
+        hover_bg: .Some(rgb_to_ui_color(p.surface))
         corners: .Capsule
         pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
         clip_children: true
     })
 
     let icon_sel = v.style(ui.Style {
-        color: .Some(p.fg)
+        color: .Some(rgb_to_ui_color(p.fg))
         font: ui.Font { size_pt: FONT_PT_ICON, face: FACE_REG }
     })
     let icon_idle = v.style(ui.Style {
-        color: .Some(p.muted)
+        color: .Some(rgb_to_ui_color(p.muted))
         font: ui.Font { size_pt: FONT_PT_ICON, face: FACE_REG }
     })
     let hint_key_box = v.style(ui.Style {
-        bg: .Some(p.bar_bg)
+        bg: .Some(rgb_to_ui_color(p.bar_bg))
         corners: .Capsule
     })
     let hint_key_txt = v.style(ui.Style {
-        color: .Some(p.accent)
+        color: .Some(rgb_to_ui_color(p.accent))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_BOLD }
     })
     let title_sel = v.style(ui.Style {
-        color: .Some(p.fg)
+        color: .Some(rgb_to_ui_color(p.fg))
         font: ui.Font { size_pt: FONT_PT_BODY, face: FACE_MED }
     })
     let title_idle = v.style(ui.Style {
-        color: .Some(p.fg)
+        color: .Some(rgb_to_ui_color(p.fg))
         font: ui.Font { size_pt: FONT_PT_BODY, face: FACE_REG }
     })
     let sub_sel = v.style(ui.Style {
-        color: .Some(p.muted)
+        color: .Some(rgb_to_ui_color(p.muted))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG }
     })
     let sub_idle = v.style(ui.Style {
-        color: .Some(p.faint)
+        color: .Some(rgb_to_ui_color(p.faint))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_REG }
     })
     let pin_mark = v.style(ui.Style {
-        color: .Some(p.accent)
+        color: .Some(rgb_to_ui_color(p.accent))
         font: ui.Font { size_pt: FONT_PT_META, face: FACE_SEMI }
     })
     let fav_clip = v.style(ui.Style {

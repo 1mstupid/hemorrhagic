@@ -2,7 +2,7 @@ namespace hemorrhagic
 
 // Native Blood Emoji Picker + Pure-Blood `NotoColorEmoji.ttf` (`cmap` fmt 12 + `CBLC`/`CBDT`)
 // full-color PNG extractor, PNG decoder (`std.compress.deflate.inflate`), and premultiplied-alpha
-// area-box downscaler into `44×44` RGBA cached on disk in `~/.cache/hemorrhagic/icons/`.
+// weighted area-box downscaler outputting straight `44×44` RGBA cached on disk in `~/.cache/hemorrhagic/icons/`.
 // Zero `magick`/Python subprocesses per emoji (~0.3 ms cold, < 0.05 ms from disk cache).
 
 priv struct CmapGroup {
@@ -269,7 +269,7 @@ priv fn extract_emoji_png(ef: EmojiFontIndex, cp: u32) -> Option<Vec<u8>> needs 
     .None
 }
 
-// ── Pure-Blood PNG Decoder & Premultiplied-Alpha Area-Box Downscaler ─────────
+// ── Pure-Blood PNG Decoder & Straight-RGBA Area-Box Downscaler ───────────────
 
 priv fn abs_i32(v: i32) -> i32 {
     if v < 0i32 { -v } else { v }
@@ -449,7 +449,8 @@ pub fn decode_png_rgba(v: [u8]) -> Option<(Vec<u8>, u64, u64)> {
 }
 
 // Area-box downscales RGBA into a centered `dst_px × dst_px` square using premultiplied alpha
-// weighting so transparent emoji borders stay razor-sharp with zero color fringing.
+// weighting for crisp borders, then un-premultiplies back to straight RGBA (matching `icons.blood`
+// and `actions.blood` cache files).
 priv fn downscale_rgba_square(src: [u8], sw: u64, sh: u64, dst_px: u64) -> std.bytes.Bytes {
     let total = dst_px * dst_px * 4u64
     let buf = Vec.filled<u8>(total, 0u8)
@@ -513,15 +514,67 @@ priv fn downscale_rgba_square(src: [u8], sw: u64, sh: u64, dst_px: u64) -> std.b
     out
 }
 
+priv fn emoji_cache_paths(cp: u32, home: str) -> (str, str) {
+    let hex = u32_hex(cp)
+    let cache_dir = if !home.is_empty() { "${home}/.cache/hemorrhagic/icons" } else { "" }
+    let cache_path = if !cache_dir.is_empty() { "${cache_dir}/em_${hex}.rgba" } else { "" }
+    (cache_dir, cache_path)
+}
+
+priv fn emoji_cache_valid(cache_path: str, expect: u64) -> bool needs { std.sys.Fs } {
+    if cache_path.is_empty() { return false }
+    let st = std.sys.Fs.stat(cache_path) catch { std.sys.IoError { .. } => return false }
+    st.len == expect
+}
+
+priv fn decode_and_cache_emoji_rgba(ef: EmojiFontIndex, cp: u32, cache_dir: str, cache_path: str) -> Option<(std.bytes.Bytes, bool)> needs { std.sys.Fs } {
+    let expect = ICON_PX * ICON_PX * 4u64
+    let .Some(png) = extract_emoji_png(ef, cp) else { return .None }
+    let .Some((rgba, w, h)) = decode_png_rgba(png.view_of()) else { return .None }
+    let scaled = downscale_rgba_square(rgba.view_of(), w, h, ICON_PX)
+    if scaled.len() != expect { return .None }
+
+    let saved = false
+    if !cache_path.is_empty() {
+        saved = try {
+            std.sys.Fs.make_dir_all(cache_dir)?
+            let view = scaled.view_of()
+            let v: Vec<u8> = Vec.with_capacity(view.len())
+            for i in 0..view.len() { v.push(view[i]) }
+            let tmp = "${cache_path}.tmp"
+            std.sys.Fs.write(tmp, v)?
+            std.sys.Fs.rename(tmp, cache_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    .Some((move scaled, saved))
+}
+
+// Ensures `~/.cache/hemorrhagic/icons/em_<hex>.rgba` contains a `44×44` straight RGBA emoji,
+// returning its disk path (without reading pixel payloads into Blood heap on valid cache hits).
+pub fn ensure_emoji_rgba_path(ef: EmojiFontIndex, emoji: str, home: str) -> str needs { std.sys.Fs } {
+    if home.is_empty() { return "" }
+    let cp = first_codepoint(emoji)
+    if cp == 0u32 { return "" }
+    let expect = ICON_PX * ICON_PX * 4u64
+    let (cache_dir, cache_path) = emoji_cache_paths(cp, home)
+    if emoji_cache_valid(cache_path, expect) {
+        return cache_path
+    }
+    let .Some((_, saved)) = decode_and_cache_emoji_rgba(ef, cp, cache_dir, cache_path) else { return "" }
+    if saved { cache_path } else { "" }
+}
+
+// Decodes (or loads from `~/.cache/hemorrhagic/icons/em_<hex>.rgba`) a `44×44` straight RGBA emoji.
 pub fn load_or_decode_emoji_rgba(ef: EmojiFontIndex, emoji: str, home: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
     let cp = first_codepoint(emoji)
     if cp == 0u32 { return .None }
-    let hex = u32_hex(cp)
     let expect = ICON_PX * ICON_PX * 4u64
-    let cache_dir = "${home}/.cache/hemorrhagic/icons"
-    let cache_path = "${cache_dir}/em_${hex}.rgba"
+    let (cache_dir, cache_path) = emoji_cache_paths(cp, home)
 
-    if !home.is_empty() && (std.sys.Fs.exists(cache_path) catch { std.sys.IoError { .. } => false }) {
+    if !cache_path.is_empty() && (std.sys.Fs.exists(cache_path) catch { std.sys.IoError { .. } => false }) {
         let cached = std.sys.Fs.read_regular_bounded(cache_path, expect + 64u64) catch {
             std.sys.IoError { .. } => std.bytes.Bytes.new()
         }
@@ -530,24 +583,7 @@ pub fn load_or_decode_emoji_rgba(ef: EmojiFontIndex, emoji: str, home: str) -> O
         }
     }
 
-    let .Some(png) = extract_emoji_png(ef, cp) else { return .None }
-    let .Some((rgba, w, h)) = decode_png_rgba(png.view_of()) else { return .None }
-    let scaled = downscale_rgba_square(rgba.view_of(), w, h, ICON_PX)
-    if scaled.len() != expect { return .None }
-
-    if !home.is_empty() {
-        let _ = try {
-            std.sys.Fs.make_dir_all(cache_dir)?
-            let view = scaled.view_of()
-            let v: Vec<u8> = Vec.with_capacity(view.len())
-            for i in 0..view.len() { v.push(view[i]) }
-            let tmp = "${cache_path}.tmp"
-            std.sys.Fs.write(tmp, v)?
-            std.sys.Fs.rename(tmp, cache_path)?
-        } catch {
-            std.sys.IoError { .. } => ()
-        }
-    }
+    let .Some((scaled, _)) = decode_and_cache_emoji_rgba(ef, cp, cache_dir, cache_path) else { return .None }
     .Some(move scaled)
 }
 
@@ -914,5 +950,43 @@ test "decode_png_rgba decodes RGBA and 4-bit indexed PNGs and emoji catalog buil
                 assert false
             }
         }
+    }
+}
+
+test "ensure_emoji_rgba_path returns cached 7744-byte path in MemFs and downscale outputs straight RGBA" {
+    // Verify downscale_rgba_square outputs straight (unpremultiplied) RGBA.
+    let straight_px: Vec<u8> = [200u8, 100u8, 50u8, 128u8]
+    let scaled = downscale_rgba_square(straight_px.view_of(), 1u64, 1u64, 2u64)
+    assert scaled.len() == 16u64
+    let sv = scaled.view_of()
+    // Center pixel at (0,0) in 2x2: straight RGB (200, 100, 50) > alpha (128), not premultiplied (100, 50, 25).
+    assert sv[0] == 200u8 && sv[1] == 100u8 && sv[2] == 50u8 && sv[3] == 128u8
+
+    provide { std.sys.MemFs } {
+        let home = "/memhome"
+        let cache_dir = "${home}/.cache/hemorrhagic/icons"
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        let ef = EmojiFontIndex {
+            font_path: ""
+            cbdt_off: 0u64
+            cbdt_len: 0u64
+            groups: []
+            subtables: []
+        }
+
+        assert ensure_emoji_rgba_path(ef, "", home) == ""
+        assert ensure_emoji_rgba_path(ef, "🔥", "") == ""
+
+        let hex = u32_hex(first_codepoint("🔥"))
+        let em_path = "${cache_dir}/em_${hex}.rgba"
+        std.sys.Fs.write(em_path, Vec.filled<u8>(ICON_PX * ICON_PX * 4u64, 77u8))?
+        assert ensure_emoji_rgba_path(ef, "🔥", home) == em_path
+
+        // Truncated emoji cache file must not be treated as a valid cache hit.
+        let bad_hex = u32_hex(first_codepoint("💀"))
+        let bad_em_path = "${cache_dir}/em_${bad_hex}.rgba"
+        std.sys.Fs.write(bad_em_path, Vec.filled<u8>(100u64, 1u8))?
+        assert ensure_emoji_rgba_path(ef, "💀", home) == ""
     }
 }
