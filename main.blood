@@ -12,7 +12,7 @@ namespace hemorrhagic
 //   - `hemorrhagic --bench`  : live corpus indexing + 1,000-query microsecond benchmark
 
 pub const PANEL_W: f32 = 608.0
-pub const PANEL_H: f32 = 520.0
+pub const PANEL_H: f32 = 608.0
 pub const SHADOW_X: f32 = 26.0
 pub const SHADOW_TOP: f32 = 20.0
 pub const VISIBLE_ROWS: u64 = 8u64
@@ -603,11 +603,28 @@ priv fn section_title(mode: QueryMode, file_root: str, home: str, showing_pins: 
     }
 }
 
+pub fn visible_inline_section_headers(results: [Entry], scroll_off: u64, visible_rows: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if scroll_off >= results.len() || visible_rows == 0u64 { return out }
+    let end = scroll_off + visible_rows
+    let stop = if end > results.len() { results.len() } else { end }
+    let prev = ""
+    for i in scroll_off..stop {
+        let lbl = unified_section_label(results[i].kind)
+        if !lbl.is_empty() && (i == scroll_off || lbl != prev) {
+            out.push((i, lbl.clone()))
+            prev = lbl
+        }
+    }
+    out
+}
+
 priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     let p = s.pal
     let (eff_mode, _) = resolve_mode(s.scope, s.query)
     let panel_open = is_panel_open(s)
     let showing_pins = panel_open && s.file_root.is_empty() && (eff_mode is .Unified) && s.query.is_empty() && s.idx.pins.len() > 0u64
+    let show_inline_sections = panel_open && (eff_mode is .Unified) && !s.query.is_empty()
     let sec_lbl = section_title(eff_mode, s.file_root, s.idx.home, showing_pins, s.query.is_empty())
 
     // Transparent outer wrapper with margin so the card's soft Gaussian drop shadow never clips.
@@ -674,6 +691,10 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     // Quiet section label directly above results (e.g. "Pinned", "Windows", "~/Projects").
     let sec_wrap = v.style(ui.Style {
         pad: ui.Insets { left: 12.0, top: 2.0, right: 12.0, bottom: 2.0, specified: true }
+    })
+    let inline_sec_first = sec_wrap
+    let inline_sec_next = v.style(ui.Style {
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 2.0, specified: true }
     })
     let sec_style = v.style(ui.Style {
         color: .Some(p.muted)
@@ -845,7 +866,21 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
                     } else {
                         let end = s.scroll_off + VISIBLE_ROWS
                         let stop = if end > s.results.len() { s.results.len() } else { end }
+                        let inline_hdrs = if show_inline_sections {
+                            visible_inline_section_headers(s.results.view_of(), s.scroll_off, VISIBLE_ROWS)
+                        } else {
+                            []
+                        }
+                        let hdr_pos: u64 = 0u64
                         for i in s.scroll_off..stop {
+                            if hdr_pos < inline_hdrs.len() && inline_hdrs[hdr_pos].0 == i {
+                                let sec_name = inline_hdrs[hdr_pos].1
+                                let h_st = if i == s.scroll_off { inline_sec_first } else { inline_sec_next }
+                                v.row_ix(10000u64 + i, ui.Box { w: .Fill, h: .Hug, align: .Center, snap: true, style: h_st }) { v =>
+                                    v.text("sht", sec_name, sec_style)
+                                }
+                                hdr_pos += 1u64
+                            }
                             let row_e = s.results[i]
                             let vis_idx = i - s.scroll_off
                             let is_sel = i == s.selected
@@ -2388,5 +2423,54 @@ test "apply_async_dns_update preserves selected entry identity when DNS inserts 
         assert changed_u
         assert st_u.results.len() == 4u64 && (st_u.results[3].kind is .Web) && st_u.results[3].value == "https://main.rs"
         assert st_u.selected == 2u64 && st_u.results[st_u.selected].value == chosen_u
+    }
+}
+
+test "visible_inline_section_headers emits top and boundary labels while scrolling and keeps Ctrl+1..8 aligned" {
+    let entries: Vec<Entry> = [
+        make_entry(.Tab, "T1", "a.dev", "t1", "https://a.dev", "T1", false, 0u64, false),
+        make_entry(.Tab, "T2", "b.dev", "t2", "https://b.dev", "T2", false, 0u64, false),
+        make_entry(.Bookmark, "B1", "c.dev", "https://c.dev", "c.dev", "B1", false, 0u64, false),
+        make_entry(.Dir, "tests", "~/Projects", "/home/waltz/Projects/tests", "~", "tests", true, 1u64, false),
+        make_entry(.File, "test.rs", "~/Projects", "/home/waltz/Projects/test.rs", "~", "test.rs", false, 1u64, false),
+        make_entry(.Music, "Song", "Art · 3:00", "s.flac", "Art", "Song", false, 0u64, false),
+    ]
+
+    // From top: Tabs@0, Bookmarks@2, Files@3 (Dir and File share "Files"), Music@5
+    let h0 = visible_inline_section_headers(entries.view_of(), 0u64, 8u64)
+    assert h0.len() == 4u64
+    assert h0[0].0 == 0u64 && h0[0].1 == "Tabs"
+    assert h0[1].0 == 2u64 && h0[1].1 == "Bookmarks"
+    assert h0[2].0 == 3u64 && h0[2].1 == "Files"
+    assert h0[3].0 == 5u64 && h0[3].1 == "Music"
+
+    // Scrolled partway into Tabs (scroll_off = 1): still shows "Tabs" above row 1
+    let h1 = visible_inline_section_headers(entries.view_of(), 1u64, 4u64)
+    assert h1.len() == 3u64
+    assert h1[0].0 == 1u64 && h1[0].1 == "Tabs"
+    assert h1[1].0 == 2u64 && h1[1].1 == "Bookmarks"
+    assert h1[2].0 == 3u64 && h1[2].1 == "Files"
+
+    // Offline scene layout renders inline sections cleanly with PANEL_H headroom and ActivateSlot still indexes selectable rows
+    let st = AppState {
+        pal: Palette {}
+        idx: Index { home: "/home/waltz" }
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        scope: .Unified
+        query: "test"
+        results: move entries
+        scroll_off: 1u64
+        selected: 1u64
+        visible: true
+    }
+    assert PANEL_H >= 600.0
+    let scene: ui.Scene<Msg> = ui.Scene.new(PANEL_W, PANEL_H)
+    let fake = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let kind = scene.step_outline_with(st, mut fake, text, draw_launcher)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    provide { std.sys.Host } {
+        let _ = on_msg(mut st, Msg.ActivateSlot { slot: 1u64 }, ui.Cmds.new())
+        assert st.should_exec is .Some(chosen) && chosen.title == "B1"
     }
 }
