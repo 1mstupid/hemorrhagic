@@ -1,12 +1,18 @@
 # Hemorrhagic
 
-Minimal, native Wayland (`wlr-layer-shell`) desktop launcher written in [Blood](https://github.com/anomalyco/blood) (`v0.0.30`).
+Minimal, native Wayland (`wlr-layer-shell` + `wl_shm`) desktop launcher split into a headless [Blood](https://github.com/anomalyco/blood) (`v0.0.30`) daemon (`hemorrhagic-daemon`) and a thin resident Rust frontend (`hemorrhagic-ui`).
 
 Initial state is a blank matte floating pill (`Maple Mono NL NF`, themed from `~/.local/state/colors.ini`); results unfurl smoothly inside the same rounded card with pill row highlights when typing, activating a scope chord, or peeking with `Down`.
 
+## Architecture
+
+- **`hemorrhagic-daemon` (Blood `v0.0.30`)**: Depends only on `fuzzy` and `walk` (links only `libc`). Owns indexing, ranking, Hyprland/CDP/MPD clients, async DNS, shell completion, frecency, pins, actions, and disk-cached icon/preview decoding over a `std.sys.Poll` event loop.
+- **`hemorrhagic-ui` (Rust `wl_shm`)**: Uses `smithay-client-toolkit` + `calloop` + `tiny-skia` + `cosmic-text` (no Vulkan, `wgpu-native`, OpenGL, GTK, Qt, FreeType, HarfBuzz, or Fontconfig) to render the launcher card, inline sections, hints, and non-focusing side preview popout into `wl_shm` buffers. On `Hide`, it destroys both layer-shell surfaces and drops `wl_shm` `SlotPool`/`Pixmap` allocations, `SwashCache`, and loaded image caches while keeping `FontSystem` warm.
+- **IPC & footprint**: Newline-delimited JSON (NDJSON) over `$XDG_RUNTIME_DIR/hemorrhagic.sock` (`0o600`), also serving CLI control commands. Measured on Wayland: `hemorrhagic-daemon` **6.7 MiB** + `hemorrhagic-ui` **5.8 MiB** (**12.5 MiB** combined cold idle; **16.4 MiB** post-toggle hidden; **19.3 MiB** while open), down from ~71 MiB RSS on the previous `wgpu-native`/Vulkan daemon, with **331 µs/query** average fuzzy search across 21,761 items (`--bench`).
+
 ## Features
 
-- **Warm resident daemon** (`hemorrhagic daemon` + `hemorrhagic toggle|show [scope] [--hints]`, `hide|reload|quit`): zero idle CPU via `watch_fd` over a `0o600` Unix socket (`$XDG_RUNTIME_DIR/hemorrhagic.sock`), instant reveal, direct-to-scope / armed-hints triggers, automatic background reindex.
+- **Warm resident daemon** (`hemorrhagic daemon` + `hemorrhagic toggle|show [scope] [--hints]`, `hide|reload|quit`): zero idle CPU via `std.sys.Poll` over a `0o600` Unix socket (`$XDG_RUNTIME_DIR/hemorrhagic.sock`), instant reveal, direct-to-scope / armed-hints triggers, automatic background reindex, and clean UI respawn if `hemorrhagic-ui` exits unexpectedly.
 - **Zero-clone top-K fuzzy ranking** (`pkg/fuzzy`): broot-style path/multi-token file search (`alac/def`, `helix nix`, dotfile discipline) + persistent time-decayed frecency & per-query learning (`~/.local/state/hemorrhagic/frecency.json`) across launches, `Ctrl+e`/`Ctrl+o`, and unified window focus.
 - **Native loopback TCP clients** (no `xdg-open` / `curl` / `mpc` spawn tax):
   - **Helium CDP** (`127.0.0.1:9222`): live tab search/switch/close and ~3–9 ms direct tab opening (`PUT /json/new`) with Hyprland focus.
@@ -67,12 +73,17 @@ hemorrhagic --bench                       # index + 1,000-query benchmark on liv
 ## Build & NixOS
 
 ```sh
-# Pure Nix build
+# Pure Nix build (installs libexec/hemorrhagic-daemon, libexec/hemorrhagic-ui, and bin/hemorrhagic)
 nix build
 
-# Local dev shell (devenv or nix develop)
-devenv shell -- sh -c 'blood check . && blood test . && blood build --release -o ./hemorrhagic'
+# Dev shell checks (Blood daemon + Rust wl_shm UI)
+nix develop --command sh -c 'blood --frozen check . && blood --frozen test . && cargo test --offline --manifest-path ui-rs/Cargo.toml'
+
+# Local release builds from dev shell
+nix develop --command sh -c 'blood --frozen build --release -o ./hemorrhagic-daemon && cargo build --release --offline --manifest-path ui-rs/Cargo.toml'
 ```
+
+The `bin/hemorrhagic` wrapper exports `HEMORRHAGIC_UI_BIN=$out/libexec/hemorrhagic-ui` and adds `poppler-utils` to `PATH` for PDF popout previews.
 
 Add as a NixOS flake input:
 
@@ -83,4 +94,4 @@ inputs.hemorrhagic = {
 };
 ```
 
-And enable `inputs.hemorrhagic.nixosModules.default` with `programs.hemorrhagic.enable = true;` (or install `inputs'.hemorrhagic.packages.default`).
+And enable `inputs.hemorrhagic.nixosModules.default` with `programs.hemorrhagic.enable = true;` (unchanged; or install `inputs'.hemorrhagic.packages.default`).

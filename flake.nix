@@ -1,5 +1,5 @@
 {
-  description = "Hemorrhagic — minimal native Wayland (wlr-layer-shell) desktop launcher written in Blood";
+  description = "Hemorrhagic — minimal native Wayland (wlr-layer-shell) desktop launcher (headless Blood daemon + thin Rust wl_shm UI)";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -55,129 +55,10 @@
       '';
     };
 
-    # wgpu-native v29.0.1.1 required by Blood's `pkg/ui` Vulkan/Wayland renderer.
-    wgpuNative = pkgs.stdenv.mkDerivation {
-      pname = "wgpu-native";
-      version = "29.0.1.1";
-
-      src = pkgs.fetchurl {
-        url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip";
-        sha256 = "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a";
-      };
-
-      nativeBuildInputs = [
-        pkgs.unzip
-        pkgs.autoPatchelfHook
-      ];
-      appendRunpaths = [
-        "${lib.getLib pkgs.vulkan-loader}/lib"
-        "/run/opengl-driver/lib"
-      ];
-      buildInputs = [
-        pkgs.stdenv.cc.cc.lib
-        pkgs.vulkan-loader
-        pkgs.wayland
-        pkgs.libxcb
-        pkgs.libxkbcommon
-      ];
-
-      sourceRoot = ".";
-      dontConfigure = true;
-      dontBuild = true;
-
-      installPhase = ''
-        runHook preInstall
-        mkdir -p $out/include $out/lib
-        cp -a include/. $out/include/
-        cp -a lib/. $out/lib/
-        runHook postInstall
-      '';
-    };
-
     clangPkg = pkgs.llvmPackages_20.clang;
-    clangUnwrapped = pkgs.llvmPackages_20.clang-unwrapped;
     lldPkg = pkgs.llvmPackages_20.lld;
 
-    uiDevLibs = [
-      pkgs.wayland
-      pkgs.libxcb
-      pkgs.libxkbcommon
-      pkgs.freetype
-      pkgs.harfbuzz
-      pkgs.fontconfig
-      pkgs.vulkan-loader
-    ];
-
-    uiHeaderPkgs = [
-      pkgs.glibc.dev
-      pkgs.linuxHeaders
-      pkgs.xorgproto
-      pkgs.libxau.dev
-      pkgs.libxdmcp.dev
-      pkgs.libpng.dev
-      pkgs.zlib.dev
-      pkgs.bzip2.dev
-      pkgs.brotli.dev
-      pkgs.expat.dev
-      pkgs.glib.dev
-      pkgs.wayland.dev
-      pkgs.libxcb.dev
-      pkgs.libxkbcommon.dev
-      pkgs.freetype.dev
-      pkgs.harfbuzz.dev
-      pkgs.fontconfig.dev
-      pkgs.vulkan-headers
-      wgpuNative
-    ];
-
-    uiLibDirs =
-      ["${wgpuNative}/lib"]
-      ++ map (p: "${lib.getLib p}/lib") uiDevLibs;
-
-    # Confinement-compatible Clang wrapper exposing system + wgpu C headers under one store prefix.
-    wgpuClang = pkgs.stdenvNoCC.mkDerivation {
-      pname = "wgpu-clang";
-      version = "20.1.8";
-      dontUnpack = true;
-      dontConfigure = true;
-      dontBuild = true;
-
-      installPhase = ''
-        runHook preInstall
-        mkdir -p $out/bin $out/include $out/lib/clang
-
-        cp -rL ${clangUnwrapped.lib}/lib/clang/. $out/lib/clang/
-        chmod -R u+w $out/lib/clang
-        clang_ver="$(ls -1 $out/lib/clang | head -n 1)"
-
-        for pkg in ${lib.concatStringsSep " " uiHeaderPkgs}; do
-          if [ -d "$pkg/include" ]; then
-            cp -rnL "$pkg/include/." $out/include/
-            chmod -R u+w $out/include
-          fi
-        done
-
-        cat > $out/bin/wgpu-clang <<EOF
-        #!/bin/sh
-        if [ "\$1" = "--version" ] || [ "\$1" = "-v" ]; then
-          exec ${clangPkg}/bin/clang "\$@"
-        fi
-        exec ${clangPkg}/bin/clang \\
-          -nostdinc \\
-          -DUI_LINUX_HAS_WGPU=1 \\
-          -isystem "$out/lib/clang/$clang_ver/include" \\
-          -isystem "$out/include" \\
-          -isystem "$out/include/freetype2" \\
-          -isystem "$out/include/harfbuzz" \\
-          ${lib.concatMapStringsSep " \\\n          " (d: "-L${d} -Wl,-rpath,${d}") uiLibDirs} \\
-          "\$@"
-        EOF
-        chmod +x $out/bin/wgpu-clang
-        runHook postInstall
-      '';
-    };
-
-    # Fixed-output derivation caching Blood's locked package tree + provenance receipts.
+    # Fixed-output derivation caching Blood's locked package tree (`fuzzy` + `walk` only).
     bloodDeps = pkgs.stdenvNoCC.mkDerivation {
       pname = "hemorrhagic-blood-deps";
       version = "0.1.0";
@@ -192,7 +73,7 @@
 
       outputHashAlgo = "sha256";
       outputHashMode = "recursive";
-      outputHash = "sha256-n5rxlXp7v4zBibdzvJMS5CuH13LyH47eyqOeOg5PTec=";
+      outputHash = "sha256-mYNSijK1RKOz1fjrVRmPeT9f5sz9Ex7XxH3EvZJ7AfY=";
 
       buildPhase = ''
         export HOME="$TMPDIR/home"
@@ -219,6 +100,39 @@
         type == "regular" && (lib.hasSuffix ".blood" name || name == "package.lock");
     };
 
+    hemorrhagicUiSrc = lib.cleanSourceWith {
+      src = lib.cleanSource ./ui-rs;
+      filter = path: type:
+        !(type == "directory" && baseNameOf path == "target");
+    };
+
+    # Thin resident Wayland (`wlr-layer-shell` + `wl_shm`) UI frontend.
+    hemorrhagicUi = pkgs.rustPlatform.buildRustPackage {
+      pname = "hemorrhagic-ui";
+      version = "0.1.0";
+      src = hemorrhagicUiSrc;
+      cargoLock.lockFile = ./ui-rs/Cargo.lock;
+
+      nativeBuildInputs = [pkgs.pkg-config];
+      buildInputs = [
+        pkgs.wayland
+        pkgs.libxkbcommon
+      ];
+      # Supply a minimal check-only font so cosmic-text unit tests run in the pure sandbox.
+      nativeCheckInputs = [pkgs.dejavu_fonts];
+      preCheck = ''
+        export HOME="$TMPDIR/test-home"
+        mkdir -p "$HOME/.local/share"
+        ln -s "${pkgs.dejavu_fonts}/share/fonts" "$HOME/.local/share/fonts"
+      '';
+
+      meta = {
+        description = "Thin resident wl_shm Wayland UI frontend for hemorrhagic-daemon";
+        mainProgram = "hemorrhagic-ui";
+        platforms = ["x86_64-linux"];
+      };
+    };
+
     hemorrhagicPkg = pkgs.stdenvNoCC.mkDerivation {
       pname = "hemorrhagic";
       version = "0.1.0";
@@ -226,47 +140,42 @@
 
       nativeBuildInputs = [
         blood
-        wgpuClang
         clangPkg
         lldPkg
-        pkgs.pkg-config
       ];
 
       buildPhase = ''
         runHook preBuild
         export HOME="$TMPDIR/home"
         export XDG_CACHE_HOME="$TMPDIR/cache"
-        export BLOOD_CC="${wgpuClang}/bin/wgpu-clang"
-        export WGPU_NATIVE_DIR="${wgpuNative}"
-        export LD_LIBRARY_PATH="${lib.makeLibraryPath uiDevLibs}:${wgpuNative}/lib"
+        export BLOOD_CC="${clangPkg}/bin/clang"
         mkdir -p "$HOME" "$XDG_CACHE_HOME/blood/v1"
         cp -r "${bloodDeps}/blood/v1/pkgs" "$XDG_CACHE_HOME/blood/v1/pkgs"
         chmod -R u+w "$XDG_CACHE_HOME"
 
         blood --frozen check .
         blood --frozen test .
-        blood --frozen build --release -o "$TMPDIR/hemorrhagic"
+        blood --frozen build --release -o "$TMPDIR/hemorrhagic-daemon"
         runHook postBuild
       '';
 
       installPhase = ''
         runHook preInstall
-        install -Dm755 "$TMPDIR/hemorrhagic" "$out/bin/.hemorrhagic-unwrapped"
+        install -Dm755 "$TMPDIR/hemorrhagic-daemon" "$out/libexec/hemorrhagic-daemon"
+        ln -s "${hemorrhagicUi}/bin/hemorrhagic-ui" "$out/libexec/hemorrhagic-ui"
+        mkdir -p "$out/bin"
         cat > "$out/bin/hemorrhagic" <<EOF
         #!/bin/sh
-        if [ -z "\''${VK_DRIVER_FILES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then
-          export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json
-        fi
+        export HEMORRHAGIC_UI_BIN="$out/libexec/hemorrhagic-ui"
         export PATH="${pkgs.poppler-utils}/bin\''${PATH:+:\$PATH}"
-        export LD_LIBRARY_PATH="${lib.getLib pkgs.vulkan-loader}/lib:/run/opengl-driver/lib\''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-        exec "$out/bin/.hemorrhagic-unwrapped" "\$@"
+        exec "$out/libexec/hemorrhagic-daemon" "\$@"
         EOF
         chmod +x "$out/bin/hemorrhagic"
         runHook postInstall
       '';
 
       meta = {
-        description = "Minimal native Wayland (wlr-layer-shell) desktop launcher written in Blood";
+        description = "Minimal native Wayland (wlr-layer-shell) desktop launcher (headless Blood daemon + thin Rust wl_shm UI)";
         mainProgram = "hemorrhagic";
         platforms = ["x86_64-linux"];
       };
@@ -299,34 +208,23 @@
     };
 
     devShells.${system}.default = pkgs.mkShell {
-      packages =
-        [
-          blood
-          wgpuNative
-          wgpuClang
-          clangPkg
-          lldPkg
-          pkgs.pkg-config
-          pkgs.git
-          pkgs.hyperfine
-          pkgs.vulkan-headers
-          pkgs.vulkan-tools
-          pkgs.wayland-protocols
-          pkgs.poppler-utils
-        ]
-        ++ uiDevLibs
-        ++ map lib.getDev (lib.filter (p: p ? dev) uiDevLibs);
+      packages = [
+        blood
+        clangPkg
+        lldPkg
+        pkgs.cargo
+        pkgs.rustc
+        pkgs.pkg-config
+        pkgs.wayland
+        pkgs.wayland.dev
+        pkgs.libxkbcommon
+        pkgs.libxkbcommon.dev
+        pkgs.git
+        pkgs.hyperfine
+        pkgs.poppler-utils
+      ];
 
-      BLOOD_CC = "${wgpuClang}/bin/wgpu-clang";
-      WGPU_NATIVE_DIR = "${wgpuNative}";
-      LD_LIBRARY_PATH = lib.makeLibraryPath uiDevLibs + ":${wgpuNative}/lib:/run/opengl-driver/lib";
-      PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" uiDevLibs;
-
-      shellHook = ''
-        if [ -z "''${VK_DRIVER_FILES:-}" ] && [ -f /run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then
-          export VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json
-        fi
-      '';
+      BLOOD_CC = "${clangPkg}/bin/clang";
     };
   };
 }
