@@ -77,13 +77,17 @@ hemorrhagic --bench                       # index + 1,000-query benchmark on liv
 nix build
 
 # Dev shell checks (Blood daemon + Rust wl_shm UI)
-nix develop --command sh -c 'blood --frozen check . && blood --frozen test . && cargo test --offline --manifest-path ui-rs/Cargo.toml'
+nix develop --command sh -c 'blood --frozen check . && blood --frozen test . && cargo test --manifest-path ui-rs/Cargo.toml'
 
 # Local release builds from dev shell
-nix develop --command sh -c 'blood --frozen build --release -o ./hemorrhagic-daemon && cargo build --release --offline --manifest-path ui-rs/Cargo.toml'
+nix develop --command sh -c 'blood --frozen build --release -o ./hemorrhagic-daemon && cargo build --release --manifest-path ui-rs/Cargo.toml'
 ```
 
-The `bin/hemorrhagic` wrapper exports `HEMORRHAGIC_UI_BIN=$out/libexec/hemorrhagic-ui` and adds `poppler-utils` to `PATH` for PDF popout previews.
+The `bin/hemorrhagic` wrapper exports `HEMORRHAGIC_UI_BIN=$out/libexec/hemorrhagic-ui` and adds `poppler-utils` to `PATH` for PDF popout previews. To run a locally built daemon outside the Nix wrapper, point `HEMORRHAGIC_UI_BIN` at the local Rust binary:
+
+```sh
+HEMORRHAGIC_UI_BIN=./ui-rs/target/release/hemorrhagic-ui ./hemorrhagic-daemon
+```
 
 Add as a NixOS flake input:
 

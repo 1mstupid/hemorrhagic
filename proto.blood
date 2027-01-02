@@ -100,10 +100,14 @@ priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
+priv fn bytes_to_str_lossy(out: std.bytes.Bytes) -> str {
+    out.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
+}
+
 pub fn proto_json_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     push_json_escaped(mut out, s)
-    out.to_str() catch { std.Malformed { .. } => "" }
+    bytes_to_str_lossy(out)
 }
 
 priv fn push_json_quoted(mut out: std.bytes.Bytes, s: str) {
@@ -229,7 +233,7 @@ pub fn serialize_ui_frame(frame: UiFrame) -> str {
     out.push_str(",\"popout\":")
     push_popout_json(mut out, frame.popout)
     out.push_byte(125u8)
-    out.to_str() catch { std.Malformed { .. } => "{\"t\":\"quit\"}" }
+    bytes_to_str_lossy(out)
 }
 
 pub fn serialize_ui_cmd(cmd: str) -> str {
@@ -506,6 +510,62 @@ test "serialize_ui_frame handles None and Image popout variants and serialize_ui
     assert serialize_ui_cmd("quit") == "{\"t\":\"quit\"}"
     assert serialize_ui_cmd("a\n\"b\"") == "{\"t\":\"a\\n\\\"b\\\"\"}"
     assert proto_json_escape("ok\u{0001}\t\r\n") == "ok\\u0001\\t\\r\\n"
+}
+
+test "serialize_ui_frame never emits quit and lossy fallback preserves valid frame JSON" {
+    let frame = UiFrame {
+        visible: true
+        panel_open: true
+        query: "{\"t\":\"quit\"}"
+        set_query: false
+        hint_mode: false
+        right_accepts: false
+        status_msg: "{\"t\":\"quit\"}"
+        sec_lbl: "Unified"
+        pal: Palette {}
+        rows: [
+            UiRow {
+                index: 0u64
+                title: "{\"t\":\"quit\"}"
+                subtitle: "quit"
+                glyph: ""
+                icon_path: ""
+                is_favicon: false
+                is_premultiplied: false
+                pinned: false
+            }
+        ]
+        headers: []
+        selected: 0u64
+        scroll_off: 0u64
+        popout: .None
+    }
+    let json = serialize_ui_frame(frame)
+    assert !json.contains("\"t\":\"quit\"")
+    let fbytes = std.bytes.of_str(json)
+    let fcur = std.json.Cursor.new(fbytes.view_of())
+    let fok = try {
+        assert fcur.str_or("t", "")? == "frame"
+        assert fcur.str_or("query", "")? == "{\"t\":\"quit\"}"
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert fok
+
+    // Malformed UTF-8 bytes in the serialized buffer must fall back to U+FFFD, never quit
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("{\"t\":\"frame\",\"query\":\"hi")
+    bad.push_byte(255u8)
+    bad.push_str("\"}")
+    let sanitized = bytes_to_str_lossy(bad)
+    assert !sanitized.contains("\"t\":\"quit\"")
+    let sbytes = std.bytes.of_str(sanitized)
+    let scur = std.json.Cursor.new(sbytes.view_of())
+    let sok = try {
+        assert scur.str_or("t", "")? == "frame"
+        assert scur.str_or("query", "")? == "hi\u{FFFD}"
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert sok
 }
 
 test "parse_ui_event_line parses all UiEvent variants and rejects invalid lines" {

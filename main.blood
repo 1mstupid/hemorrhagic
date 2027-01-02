@@ -1202,6 +1202,13 @@ priv enum NetStep {
     Failed
 }
 
+pub fn is_poll_eintr(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other(code) => code == std.os.EINTR
+        _ => false
+    }
+}
+
 priv fn net_step_of(err: std.sys.IoError) -> NetStep {
     match err.kind {
         .WouldBlock => .Blocked
@@ -1426,6 +1433,7 @@ priv fn close_ui_client_now(mut poll: std.sys.Poller, mut ui_clients: Vec<UiClie
 }
 
 priv fn send_ui_line_now(mut poll: std.sys.Poller, mut ui_clients: Vec<UiClient>, line: str, is_frame: bool) -> PushOutcome needs { std.sys.Poll, std.sys.Net } {
+    if line.is_empty() { return .Sent }
     let .Some(cl) = (try { .Some(ui_clients.pop_linear()?) } catch { std.NotFound {} => .None }) else {
         return .NoClient
     }
@@ -1954,13 +1962,14 @@ priv fn run_server_loop(
             let now_wait = std.perf.now_ns()
             let _ = reap_expired_pending(mut poll, mut pending, now_wait)
             let timeout_ns = next_poll_timeout_ns(state.visible, pending, now_wait)
-            let waited = try {
+            let poll_res: u8 = try {
                 let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))?
-                true
+                0u8
             } catch {
-                std.sys.IoError { .. } => false
+                err => if is_poll_eintr(err) { 1u8 } else { 2u8 }
             }
-            if !waited { break }
+            if poll_res == 1u8 { continue }
+            if poll_res != 0u8 { break }
 
             let now_ev = std.perf.now_ns()
             let ipc_cmds: Vec<IpcCmd> = []
@@ -3131,6 +3140,8 @@ test "line_conn_queue_bounded, pending cap, timeout clamp, and send_ui_line_now 
         seeded.outbox.push_str("partial")
         let uis: Vec<UiClient> = Vec.new_linear<UiClient>()
         uis.push_linear(UiClient { raw: uraw, fd: move ua, conn: move seeded })
+        assert send_ui_line_now(mut poll, mut uis, "", true) is .Sent
+        assert !uis.view_linear()[0].has_pending_frame
         assert send_ui_line_now(mut poll, mut uis, "{\"t\":\"frame\",\"n\":1}", true) is .Sent
         assert send_ui_line_now(mut poll, mut uis, "{\"t\":\"frame\",\"n\":2}", true) is .Sent
         assert uis.len() == 1u64
@@ -3200,4 +3211,12 @@ test "switch_visible_scope and show_daemon_panel report Disconnected on dead pee
         std.sync.Channel.release(move req_ch)
         std.sync.Channel.release(move res_ch)
     }
+}
+
+test "is_poll_eintr returns true only for EINTR" {
+    assert is_poll_eintr(std.sys.io(.Other { code: std.os.EINTR }, ""))
+    assert is_poll_eintr(std.sys.io_of(std.os.EINTR, ""))
+    assert !is_poll_eintr(std.sys.io(.Other { code: 22i32 }, ""))
+    assert !is_poll_eintr(std.sys.io(.WouldBlock, ""))
+    assert !is_poll_eintr(std.sys.io(.Invalid, ""))
 }
