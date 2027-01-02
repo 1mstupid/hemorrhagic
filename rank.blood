@@ -1537,14 +1537,36 @@ pub fn rank_scoped_full(
         collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 160i64, 240i64, sec_cap, mut top_act)
     }
 
+    let sec_order: Vec<(u8, i64, u64)> = Vec.with_capacity(7u64)
+    if top_win.len() > 0u64 { sec_order.push((0u8, top_win[0].score, top_win[0].title_len)) }
+    if top_app.len() > 0u64 { sec_order.push((1u8, top_app[0].score, top_app[0].title_len)) }
+    if top_tab.len() > 0u64 { sec_order.push((2u8, top_tab[0].score, top_tab[0].title_len)) }
+    if top_bmk.len() > 0u64 { sec_order.push((3u8, top_bmk[0].score, top_bmk[0].title_len)) }
+    if top_file.len() > 0u64 { sec_order.push((4u8, top_file[0].score, top_file[0].title_len)) }
+    if top_mus.len() > 0u64 { sec_order.push((5u8, top_mus[0].score, top_mus[0].title_len)) }
+    if top_act.len() > 0u64 { sec_order.push((6u8, top_act[0].score, top_act[0].title_len)) }
+    sec_order.sort_by { a, b =>
+        let c_sc = b.1.cmp(a.1)
+        if !(c_sc is .Equal) {
+            c_sc
+        } else {
+            let c_len = a.2.cmp(b.2)
+            if !(c_len is .Equal) { c_len } else { a.0.cmp(b.0) }
+        }
+    }
+
     let local_out: Vec<Entry> = Vec.with_capacity(limit)
-    append_materialized(mut local_out, top_win.view_of(), idx, path_entries, limit)
-    append_materialized(mut local_out, top_app.view_of(), idx, path_entries, limit)
-    append_materialized(mut local_out, top_tab.view_of(), idx, path_entries, limit)
-    append_materialized(mut local_out, top_bmk.view_of(), idx, path_entries, limit)
-    append_materialized(mut local_out, top_file.view_of(), idx, path_entries, limit)
-    append_materialized(mut local_out, top_mus.view_of(), idx, path_entries, limit)
-    append_materialized(mut local_out, top_act.view_of(), idx, path_entries, limit)
+    for sec in sec_order {
+        match sec.0 {
+            0u8 => append_materialized(mut local_out, top_win.view_of(), idx, path_entries, limit)
+            1u8 => append_materialized(mut local_out, top_app.view_of(), idx, path_entries, limit)
+            2u8 => append_materialized(mut local_out, top_tab.view_of(), idx, path_entries, limit)
+            3u8 => append_materialized(mut local_out, top_bmk.view_of(), idx, path_entries, limit)
+            4u8 => append_materialized(mut local_out, top_file.view_of(), idx, path_entries, limit)
+            5u8 => append_materialized(mut local_out, top_mus.view_of(), idx, path_entries, limit)
+            _ => append_materialized(mut local_out, top_act.view_of(), idx, path_entries, limit)
+        }
+    }
 
     let out: Vec<Entry> = Vec.with_capacity(limit)
     let has_web_url = false
@@ -1841,55 +1863,75 @@ test "Unified deduplicates open Tabs against Bookmarks, inherits bookmark metada
     assert r_bmk_direct.len() == 1u64 && (r_bmk_direct[0].kind is .Bookmark)
 }
 
-test "Unified groups non-empty results in fixed section order capped at 3 per section" {
+test "Unified orders sections dynamically by best match score while keeping sections contiguous and capped at 3" {
     let f_arena = std.bytes.Bytes.new()
     let f_recs: Vec<FileRec> = [
-        make_file_rec(mut f_arena, "Projects/test1.rs", false, 1u64, false),
+        make_file_rec(mut f_arena, "Projects/test", true, 1u64, false),
         make_file_rec(mut f_arena, "Projects/test2.rs", false, 1u64, false),
         make_file_rec(mut f_arena, "Projects/test3.rs", false, 1u64, false),
         make_file_rec(mut f_arena, "Projects/test4.rs", false, 1u64, false),
+        make_file_rec(mut f_arena, "Projects/salt_notes.txt", false, 1u64, false),
     ]
     let idx = Index {
         home: "/home/waltz"
         windows: [
-            make_entry(.Window, "test-win-1", "cls · ws 1", "w1", "cls", "test-win-1", false, 0u64, false),
+            make_entry(.Window, "workspace testing", "cls · ws 1", "w1", "cls", "workspace testing", false, 0u64, false),
+            make_entry(.Window, "asphalt editor", "cls · ws 2", "w2", "cls", "asphalt editor", false, 0u64, false),
         ]
         apps: [
-            make_entry(.App, "TestApp", "Tool", "testapp", "testapp.desktop", "TestApp", false, 0u64, false),
+            make_entry(.App, "Contest Tool", "Utility", "contest", "contest.desktop", "Contest Tool Utility", false, 0u64, false),
         ]
         tabs: [
-            make_entry(.Tab, "Test Tab 1", "a.dev", "t1", "https://a.dev/test", "Test Tab 1 a.dev", false, 0u64, false),
+            make_entry(.Tab, "Latest Release Notes", "a.dev", "t1", "https://a.dev/latest", "Latest Release Notes a.dev", false, 0u64, false),
         ]
         bookmarks: [
-            make_entry(.Bookmark, "Test Bmk 1", "b1.dev", "https://b1.dev", "b1.dev", "Test Bmk 1", false, 0u64, false),
-            make_entry(.Bookmark, "Test Bmk 2", "b2.dev", "https://b2.dev", "b2.dev", "Test Bmk 2", false, 0u64, false),
-            make_entry(.Bookmark, "Test Bmk 3", "b3.dev", "https://b3.dev", "b3.dev", "Test Bmk 3", false, 0u64, false),
-            make_entry(.Bookmark, "Test Bmk 4", "b4.dev", "https://b4.dev", "b4.dev", "Test Bmk 4", false, 0u64, false),
+            make_entry(.Bookmark, "Ref testing 1", "b1.dev", "https://b1.dev", "b1.dev", "Ref testing 1", false, 0u64, false),
+            make_entry(.Bookmark, "Ref testing 2", "b2.dev", "https://b2.dev", "b2.dev", "Ref testing 2", false, 0u64, false),
+            make_entry(.Bookmark, "Ref testing 3", "b3.dev", "https://b3.dev", "b3.dev", "Ref testing 3", false, 0u64, false),
+            make_entry(.Bookmark, "Ref testing 4", "b4.dev", "https://b4.dev", "b4.dev", "Ref testing 4", false, 0u64, false),
         ]
         file_arena: move f_arena
         files: move f_recs
         music: [
-            make_entry(.Music, "Test Track", "Artist · 3:00", "test.flac", "Artist", "Test Track Artist", false, 0u64, false),
+            make_entry(.Music, "salt", "Artist · 3:00", "salt.flac", "Artist", "salt Artist", false, 0u64, false),
+            make_entry(.Music, "Lab Testing", "Artist · 3:50", "test.flac", "Artist", "Lab Testing Artist", false, 0u64, false),
         ]
         actions: [
-            make_entry(.Action, "Test Action", "act", "true", "test", "Test Action test", false, 0u64, false),
+            make_entry(.Action, "Run Contest", "act", "true", "contest", "Run Contest", false, 0u64, false),
         ]
     }
     let m = fuzzy.Matcher.new(.Insensitive)
-    let r = rank_scoped_full(mut m, idx, .Unified, "", "test", [], "", 0i64, 40u64)
 
-    // Expected order: Windows(1), Applications(1), Tabs(1), Bookmarks(3), Files(3), Music(1), Actions(1), Web fallback(1) = 12
-    assert r.len() == 12u64
-    assert unified_section_label(r[0].kind) == "Windows"
-    assert unified_section_label(r[1].kind) == "Applications"
-    assert unified_section_label(r[2].kind) == "Tabs"
-    assert unified_section_label(r[3].kind) == "Bookmarks"
-    assert unified_section_label(r[5].kind) == "Bookmarks"
-    assert unified_section_label(r[6].kind) == "Files"
-    assert unified_section_label(r[8].kind) == "Files"
-    assert unified_section_label(r[9].kind) == "Music"
-    assert unified_section_label(r[10].kind) == "Actions"
-    assert unified_section_label(r[11].kind) == "Web"
+    // Exact filename "test" in Files beats substring matches in Windows/Apps/Tabs/Bookmarks -> Files leads first (capped at 3)
+    let r = rank_scoped_full(mut m, idx, .Unified, "", "test", [], "", 0i64, 40u64)
+    assert r.len() >= 10u64
+    assert unified_section_label(r[0].kind) == "Files" && r[0].title == "test"
+    assert unified_section_label(r[1].kind) == "Files"
+    assert unified_section_label(r[2].kind) == "Files"
+    assert unified_section_label(r[3].kind) != "Files"
+    assert unified_section_label(r[r.len() - 1u64].kind) == "Web"
+
+    // Every section in `r` must be contiguous (no split sections) and capped at <= 3 entries
+    let seen_secs: Set<str> = Set.new()
+    let prev_sec = ""
+    let run_len: u64 = 0u64
+    for e in r {
+        let lbl = unified_section_label(e.kind)
+        if lbl != prev_sec {
+            assert !seen_secs.contains(lbl)
+            seen_secs.insert(lbl.clone())
+            prev_sec = lbl
+            run_len = 1u64
+        } else {
+            run_len += 1u64
+            assert run_len <= UNIFIED_SECTION_CAP
+        }
+    }
+
+    // Exact track title "salt" in Music beats weaker File/Window matches -> Music leads first
+    let r_salt = rank_scoped_full(mut m, idx, .Unified, "", "salt", [], "", 0i64, 40u64)
+    assert r_salt.len() >= 2u64
+    assert unified_section_label(r_salt[0].kind) == "Music" && r_salt[0].title == "salt"
 }
 
 test "Unified open Tab inherits metadata, frecency, and query_picks from all duplicate normalized Bookmarks" {
