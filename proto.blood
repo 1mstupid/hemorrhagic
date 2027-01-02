@@ -1,0 +1,598 @@
+namespace hemorrhagic
+
+// NDJSON wire protocol between headless `hemorrhagic-daemon` and `hemorrhagic-ui`.
+// See PF-4 (Canonical NDJSON Wire Schema): single-line JSON messages terminated by `\n`.
+
+pub struct UiRow {
+    pub index: u64
+    pub title: str
+    pub subtitle: str
+    pub glyph: str
+    pub icon_path: str
+    pub is_favicon: bool
+    pub is_premultiplied: bool
+    pub pinned: bool
+}
+
+pub struct UiHeader {
+    pub row: u64
+    pub label: str
+}
+
+pub enum UiPopout {
+    None
+    Image { path: str, w: u64, h: u64, title: str, dims: str }
+    Text { lines: Vec<str>, title: str, dims: str }
+}
+
+pub struct UiFrame {
+    pub visible: bool
+    pub panel_open: bool
+    pub query: str
+    pub set_query: bool
+    pub hint_mode: bool
+    pub right_accepts: bool
+    pub status_msg: str
+    pub sec_lbl: str
+    pub pal: Palette
+    pub rows: Vec<UiRow>
+    pub headers: Vec<UiHeader>
+    pub selected: u64
+    pub scroll_off: u64
+    pub popout: UiPopout
+}
+
+pub enum UiEvent {
+    Hello { disp_w: f32, disp_h: f32, scale: u32 }
+    Display { disp_w: f32, disp_h: f32, scale: u32 }
+    Query { value: str }
+    Move { delta: i64, wrap: bool }
+    SetScope { scope: QueryMode, toggle: bool }
+    ActivateSlot { slot: u64 }
+    ToggleHint
+    TogglePin
+    Activate { shift: bool, ctrl: bool }
+    ClickRow { index: u64 }
+    ClickBackdrop
+    DrillIn
+    StepUp
+    BackspaceEmpty
+    ClearQuery
+    CloseSelected
+    OpenEditor
+    OpenTerminal
+    CopySelected { path_only: bool }
+    ReloadIndex
+    Quit
+}
+
+pub struct LineConn {
+    pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// Appends `s` with JSON string escaping (including `\n`, `\r`, `\t`, `\"`, `\\`, and `< 0x20` as `\u00xx`)
+// so serialized frames and commands are guaranteed single-line NDJSON.
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+pub fn proto_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_json_escaped(mut out, s)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn push_json_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_field_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_quoted(mut out, val)
+}
+
+priv fn push_json_field_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_bool(mut out, val)
+}
+
+priv fn push_json_field_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_palette_json(mut out: std.bytes.Bytes, pal: Palette) {
+    out.push_str("{\"light\":")
+    push_json_bool(mut out, pal.light)
+    push_json_field_str(mut out, "bg", rgb_to_hex(pal.bg))
+    push_json_field_str(mut out, "bar_bg", rgb_to_hex(pal.bar_bg))
+    push_json_field_str(mut out, "surface", rgb_to_hex(pal.surface))
+    push_json_field_str(mut out, "row_sel", rgb_to_hex(pal.row_sel))
+    push_json_field_str(mut out, "fg", rgb_to_hex(pal.fg))
+    push_json_field_str(mut out, "muted", rgb_to_hex(pal.muted))
+    push_json_field_str(mut out, "faint", rgb_to_hex(pal.faint))
+    push_json_field_str(mut out, "border", rgb_to_hex(pal.border))
+    push_json_field_str(mut out, "border_hi", rgb_to_hex(pal.border_hi))
+    push_json_field_str(mut out, "accent", rgb_to_hex(pal.accent))
+    push_json_field_str(mut out, "secondary", rgb_to_hex(pal.secondary))
+    push_json_field_str(mut out, "warm", rgb_to_hex(pal.warm))
+    push_json_field_str(mut out, "alert", rgb_to_hex(pal.alert))
+    out.push_byte(125u8)
+}
+
+priv fn push_row_json(mut out: std.bytes.Bytes, r: UiRow) {
+    out.push_str("{\"index\":")
+    out.push_u64(r.index)
+    push_json_field_str(mut out, "title", r.title)
+    push_json_field_str(mut out, "subtitle", r.subtitle)
+    push_json_field_str(mut out, "glyph", r.glyph)
+    push_json_field_str(mut out, "icon_path", r.icon_path)
+    push_json_field_bool(mut out, "is_favicon", r.is_favicon)
+    push_json_field_bool(mut out, "is_premultiplied", r.is_premultiplied)
+    push_json_field_bool(mut out, "pinned", r.pinned)
+    out.push_byte(125u8)
+}
+
+priv fn push_popout_json(mut out: std.bytes.Bytes, popout: UiPopout) {
+    match popout {
+        .None => out.push_str("{\"kind\":\"none\"}")
+        .Image { path, w, h, title, dims } => {
+            out.push_str("{\"kind\":\"image\"")
+            push_json_field_str(mut out, "path", path)
+            push_json_field_u64(mut out, "w", w)
+            push_json_field_u64(mut out, "h", h)
+            push_json_field_str(mut out, "title", title)
+            push_json_field_str(mut out, "dims", dims)
+            out.push_byte(125u8)
+        }
+        .Text { lines, title, dims } => {
+            out.push_str("{\"kind\":\"text\",\"lines\":[")
+            for i in 0..lines.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                push_json_quoted(mut out, lines[i])
+            }
+            out.push_byte(93u8)
+            push_json_field_str(mut out, "title", title)
+            push_json_field_str(mut out, "dims", dims)
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn serialize_ui_frame(frame: UiFrame) -> str {
+    let cap = 512u64 + frame.rows.len() * 192u64 + frame.headers.len() * 48u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"t\":\"frame\"")
+    push_json_field_bool(mut out, "visible", frame.visible)
+    push_json_field_bool(mut out, "panel_open", frame.panel_open)
+    push_json_field_str(mut out, "query", frame.query)
+    push_json_field_bool(mut out, "set_query", frame.set_query)
+    push_json_field_bool(mut out, "hint_mode", frame.hint_mode)
+    push_json_field_bool(mut out, "right_accepts", frame.right_accepts)
+    push_json_field_str(mut out, "status_msg", frame.status_msg)
+    push_json_field_str(mut out, "sec_lbl", frame.sec_lbl)
+    out.push_str(",\"palette\":")
+    push_palette_json(mut out, frame.pal)
+    out.push_str(",\"rows\":[")
+    for i in 0..frame.rows.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_row_json(mut out, frame.rows[i])
+    }
+    out.push_str("],\"headers\":[")
+    for i in 0..frame.headers.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let h = frame.headers[i]
+        out.push_str("{\"row\":")
+        out.push_u64(h.row)
+        push_json_field_str(mut out, "label", h.label)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    push_json_field_u64(mut out, "selected", frame.selected)
+    push_json_field_u64(mut out, "scroll_off", frame.scroll_off)
+    out.push_str(",\"popout\":")
+    push_popout_json(mut out, frame.popout)
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{\"t\":\"quit\"}" }
+}
+
+pub fn serialize_ui_cmd(cmd: str) -> str {
+    let esc = proto_json_escape(cmd)
+    "{\"t\":\"${esc}\"}"
+}
+
+priv fn parse_display_metrics(cur: std.json.Cursor) -> (f32, f32, u32) fails { std.json.Bad } {
+    let w = cur.f64_or("disp_w", 1920.0)?
+    let h = cur.f64_or("disp_h", 1080.0)?
+    let s_raw = cur.i64_or("scale", 1i64)?
+    let scale: u32 = if s_raw < 1i64 {
+        1u32
+    } else if s_raw > 4294967295i64 {
+        4294967295u32
+    } else {
+        s_raw.to_u32()
+    }
+    (w.to_f32(), h.to_f32(), scale)
+}
+
+pub fn parse_ui_event_line(line: str) -> Option<UiEvent> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    if std.text.ascii_lower_str(trimmed) == "ui-hello" {
+        return .Some(.Hello { disp_w: 1920.0, disp_h: 1080.0, scale: 1u32 })
+    }
+    if !trimmed.starts_with("{") { return .None }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    try {
+        if !(cur.kind()? is .Object) { return .None }
+        let check = cur
+        check.skip_value()?
+        if !check.at_end() { return .None }
+        let .Some(tag) = cur.opt_str("t")? else { return .None }
+        match tag {
+            "ui_hello" => {
+                let (disp_w, disp_h, scale) = parse_display_metrics(cur)?
+                .Some(.Hello { disp_w, disp_h, scale })
+            }
+            "display" => {
+                let (disp_w, disp_h, scale) = parse_display_metrics(cur)?
+                .Some(.Display { disp_w, disp_h, scale })
+            }
+            "query" => {
+                let .Some(value) = cur.opt_str("value")? else { return .None }
+                .Some(.Query { value })
+            }
+            "move" => {
+                let .Some(delta) = cur.opt_i64("delta")? else { return .None }
+                let wrap = cur.bool_or("wrap", false)?
+                .Some(.Move { delta, wrap })
+            }
+            "set_scope" => {
+                let .Some(scope_raw) = cur.opt_str("scope")? else { return .None }
+                let .Some(scope) = parse_ipc_scope(scope_raw) else { return .None }
+                let toggle = cur.bool_or("toggle", false)?
+                .Some(.SetScope { scope, toggle })
+            }
+            "activate_slot" => {
+                let .Some(slot) = cur.opt_u64("slot")? else { return .None }
+                .Some(.ActivateSlot { slot })
+            }
+            "toggle_hint" => .Some(.ToggleHint)
+            "toggle_pin" => .Some(.TogglePin)
+            "activate" => {
+                let shift = cur.bool_or("shift", false)?
+                let ctrl = cur.bool_or("ctrl", false)?
+                .Some(.Activate { shift, ctrl })
+            }
+            "click_row" => {
+                let .Some(index) = cur.opt_u64("index")? else { return .None }
+                .Some(.ClickRow { index })
+            }
+            "click_backdrop" => .Some(.ClickBackdrop)
+            "drill_in" => .Some(.DrillIn)
+            "step_up" => .Some(.StepUp)
+            "backspace_empty" => .Some(.BackspaceEmpty)
+            "clear_query" => .Some(.ClearQuery)
+            "close_selected" => .Some(.CloseSelected)
+            "open_editor" => .Some(.OpenEditor)
+            "open_terminal" => .Some(.OpenTerminal)
+            "copy_selected" => {
+                let path_only = cur.bool_or("path_only", false)?
+                .Some(.CopySelected { path_only })
+            }
+            "reload_index" => .Some(.ReloadIndex)
+            "quit" => .Some(.Quit)
+            _ => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn line_conn_take_lines(mut c: LineConn) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = c.inbox.len()
+    if n == 0u64 { return out }
+    let at: u64 = 0u64
+    while at < n {
+        let nl = std.bytes.find_byte(c.inbox.view_of(), at, n, 10u8)
+        if nl == n { break }
+        let end = if nl > at && c.inbox.byte(nl - 1u64) == 13u8 {
+            nl - 1u64
+        } else {
+            nl
+        }
+        let line = if end > at {
+            std.bytes.to_str(c.inbox.view_range(at, end)) catch {
+                std.Malformed { .. } => ""
+            }
+        } else {
+            ""
+        }
+        out.push(move line)
+        at = nl + 1u64
+    }
+    if at > 0u64 {
+        c.inbox.consume(at)
+    }
+    out
+}
+
+pub fn line_conn_push_line(mut c: LineConn, line: str) {
+    c.outbox.push_str(line)
+    c.outbox.push_byte(10u8)
+}
+
+test "serialize_ui_frame emits valid single-line JSON with escaped control chars and round-trips" {
+    let pal = Palette {}
+    let rows: Vec<UiRow> = [
+        UiRow {
+            index: 0u64
+            title: "Line1\nLine2\r\t\"Quoted\"\\Slash\u{0007}Bell"
+            subtitle: "sub\nline"
+            glyph: "󰈔"
+            icon_path: "/tmp/a\"b\\c.rgba"
+            is_favicon: true
+            is_premultiplied: false
+            pinned: true
+        }
+    ]
+    let headers: Vec<UiHeader> = [
+        UiHeader { row: 0u64, label: "Files\nSection" }
+    ]
+    let lines: Vec<str> = ["first\nline", "second\t\"line\"\\end"]
+    let frame = UiFrame {
+        visible: true
+        panel_open: true
+        query: "hello \"world\"\n"
+        set_query: true
+        hint_mode: false
+        right_accepts: true
+        status_msg: "ok\t1"
+        sec_lbl: "Unified"
+        pal
+        rows: move rows
+        headers: move headers
+        selected: 0u64
+        scroll_off: 0u64
+        popout: .Text { lines: move lines, title: "Preview\nTitle", dims: "10 lines" }
+    }
+    let json = serialize_ui_frame(frame)
+    assert !json.contains("\n") && !json.contains("\r")
+
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let parsed_ok = try {
+        assert cur.opt_str("t")? is .Some(t) && t == "frame"
+        assert cur.bool_or("visible", false)?
+        assert cur.bool_or("panel_open", false)?
+        assert cur.str_or("query", "")? == "hello \"world\"\n"
+        assert cur.bool_or("set_query", false)?
+        assert !cur.bool_or("hint_mode", true)?
+        assert cur.bool_or("right_accepts", false)?
+        assert cur.str_or("status_msg", "")? == "ok\t1"
+        assert cur.str_or("sec_lbl", "")? == "Unified"
+        assert cur.u64_or("selected", 99u64)? == 0u64
+        assert cur.u64_or("scroll_off", 99u64)? == 0u64
+
+        let pcur = cur.field("palette")?
+        assert !pcur.bool_or("light", true)?
+        assert pcur.str_or("bg", "")? == rgb_to_hex(pal.bg)
+        assert pcur.str_or("accent", "")? == rgb_to_hex(pal.accent)
+        assert pcur.str_or("alert", "")? == rgb_to_hex(pal.alert)
+
+        let rcur = cur.field("rows")?
+        let .Some(r0) = rcur.next_elem()? else { assert false; return }
+        assert r0.u64_or("index", 99u64)? == 0u64
+        assert r0.str_or("title", "")? == "Line1\nLine2\r\t\"Quoted\"\\Slash\u{0007}Bell"
+        assert r0.str_or("subtitle", "")? == "sub\nline"
+        assert r0.str_or("glyph", "")? == "󰈔"
+        assert r0.str_or("icon_path", "")? == "/tmp/a\"b\\c.rgba"
+        assert r0.bool_or("is_favicon", false)?
+        assert !r0.bool_or("is_premultiplied", true)?
+        assert r0.bool_or("pinned", false)?
+        assert rcur.next_elem()? is .None
+
+        let hcur = cur.field("headers")?
+        let .Some(h0) = hcur.next_elem()? else { assert false; return }
+        assert h0.u64_or("row", 99u64)? == 0u64
+        assert h0.str_or("label", "")? == "Files\nSection"
+        assert hcur.next_elem()? is .None
+
+        let pop = cur.field("popout")?
+        assert pop.str_or("kind", "")? == "text"
+        assert pop.str_or("title", "")? == "Preview\nTitle"
+        assert pop.str_or("dims", "")? == "10 lines"
+        let lcur = pop.field("lines")?
+        let .Some(l0) = lcur.next_elem()? else { assert false; return }
+        assert l0.as_str()? == "first\nline"
+        let .Some(l1) = lcur.next_elem()? else { assert false; return }
+        assert l1.as_str()? == "second\t\"line\"\\end"
+        assert lcur.next_elem()? is .None
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert parsed_ok
+}
+
+test "serialize_ui_frame handles None and Image popout variants and serialize_ui_cmd" {
+    let f_none = UiFrame {
+        visible: false
+        panel_open: false
+        query: ""
+        set_query: false
+        hint_mode: false
+        right_accepts: false
+        status_msg: ""
+        sec_lbl: ""
+        pal: Palette {}
+        rows: []
+        headers: []
+        selected: 0u64
+        scroll_off: 0u64
+        popout: .None
+    }
+    let j_none = serialize_ui_frame(f_none)
+    assert j_none.contains("\"popout\":{\"kind\":\"none\"}")
+
+    let f_img = UiFrame {
+        visible: true
+        panel_open: true
+        query: "pic"
+        set_query: false
+        hint_mode: false
+        right_accepts: false
+        status_msg: ""
+        sec_lbl: "Files"
+        pal: Palette {}
+        rows: []
+        headers: []
+        selected: 0u64
+        scroll_off: 0u64
+        popout: .Image { path: "/tmp/a.thmb", w: 396u64, h: 240u64, title: "photo", dims: "396x240" }
+    }
+    let j_img = serialize_ui_frame(f_img)
+    let bytes = std.bytes.of_str(j_img)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let ok = try {
+        let pop = cur.field("popout")?
+        assert pop.str_or("kind", "")? == "image"
+        assert pop.str_or("path", "")? == "/tmp/a.thmb"
+        assert pop.u64_or("w", 0u64)? == 396u64
+        assert pop.u64_or("h", 0u64)? == 240u64
+        assert pop.str_or("title", "")? == "photo"
+        assert pop.str_or("dims", "")? == "396x240"
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert ok
+
+    assert serialize_ui_cmd("hide") == "{\"t\":\"hide\"}"
+    assert serialize_ui_cmd("quit") == "{\"t\":\"quit\"}"
+    assert serialize_ui_cmd("a\n\"b\"") == "{\"t\":\"a\\n\\\"b\\\"\"}"
+    assert proto_json_escape("ok\u{0001}\t\r\n") == "ok\\u0001\\t\\r\\n"
+}
+
+test "parse_ui_event_line parses all UiEvent variants and rejects invalid lines" {
+    assert parse_ui_event_line("ui-hello")
+        is .Some(.Hello { disp_w, disp_h, scale }) && disp_w == 1920.0 && disp_h == 1080.0 && scale == 1u32
+    assert parse_ui_event_line("  UI-HELLO \r\n")
+        is .Some(.Hello { disp_w, disp_h, scale }) && disp_w == 1920.0 && disp_h == 1080.0 && scale == 1u32
+    assert parse_ui_event_line("{\"t\":\"ui_hello\",\"disp_w\":2560,\"disp_h\":1440,\"scale\":2}")
+        is .Some(.Hello { disp_w, disp_h, scale }) && disp_w == 2560.0 && disp_h == 1440.0 && scale == 2u32
+    assert parse_ui_event_line("{\"t\":\"ui_hello\",\"scale\":0}")
+        is .Some(.Hello { disp_w, disp_h, scale }) && disp_w == 1920.0 && disp_h == 1080.0 && scale == 1u32
+    assert parse_ui_event_line("{\"t\":\"ui_hello\",\"scale\":-3}")
+        is .Some(.Hello { disp_w, disp_h, scale }) && scale == 1u32
+    assert parse_ui_event_line("{\"t\":\"display\",\"disp_w\":3840.0,\"disp_h\":2160.0,\"scale\":2}")
+        is .Some(.Display { disp_w, disp_h, scale }) && disp_w == 3840.0 && disp_h == 2160.0 && scale == 2u32
+    assert parse_ui_event_line("{\"t\":\"query\",\"value\":\"hello \\\"world\\\"\"}")
+        is .Some(.Query { value: "hello \"world\"" })
+    assert parse_ui_event_line("{\"t\":\"move\",\"delta\":-1,\"wrap\":true}")
+        is .Some(.Move { delta: -1i64, wrap: true })
+    assert parse_ui_event_line("{\"t\":\"set_scope\",\"scope\":\"windows\",\"toggle\":true}")
+        is .Some(.SetScope { scope: .Windows, toggle: true })
+    assert parse_ui_event_line("{\"t\":\"set_scope\",\"scope\":\"bogus\",\"toggle\":false}") is .None
+    assert parse_ui_event_line("{\"t\":\"activate_slot\",\"slot\":3}")
+        is .Some(.ActivateSlot { slot: 3u64 })
+    assert parse_ui_event_line("{\"t\":\"toggle_hint\"}") is .Some(.ToggleHint)
+    assert parse_ui_event_line("{\"t\":\"toggle_pin\"}") is .Some(.TogglePin)
+    assert parse_ui_event_line("{\"t\":\"activate\",\"shift\":true,\"ctrl\":false}")
+        is .Some(.Activate { shift: true, ctrl: false })
+    assert parse_ui_event_line("{\"t\":\"click_row\",\"index\":4}")
+        is .Some(.ClickRow { index: 4u64 })
+    assert parse_ui_event_line("{\"t\":\"click_backdrop\"}") is .Some(.ClickBackdrop)
+    assert parse_ui_event_line("{\"t\":\"drill_in\"}") is .Some(.DrillIn)
+    assert parse_ui_event_line("{\"t\":\"step_up\"}") is .Some(.StepUp)
+    assert parse_ui_event_line("{\"t\":\"backspace_empty\"}") is .Some(.BackspaceEmpty)
+    assert parse_ui_event_line("{\"t\":\"clear_query\"}") is .Some(.ClearQuery)
+    assert parse_ui_event_line("{\"t\":\"close_selected\"}") is .Some(.CloseSelected)
+    assert parse_ui_event_line("{\"t\":\"open_editor\"}") is .Some(.OpenEditor)
+    assert parse_ui_event_line("{\"t\":\"open_terminal\"}") is .Some(.OpenTerminal)
+    assert parse_ui_event_line("{\"t\":\"copy_selected\",\"path_only\":true}")
+        is .Some(.CopySelected { path_only: true })
+    assert parse_ui_event_line("{\"t\":\"reload_index\"}") is .Some(.ReloadIndex)
+    assert parse_ui_event_line("{\"t\":\"quit\"}") is .Some(.Quit)
+
+    assert parse_ui_event_line("") is .None
+    assert parse_ui_event_line("{\"t\":\"query\"}") is .None
+    assert parse_ui_event_line("{\"t\":\"move\"}") is .None
+    assert parse_ui_event_line("{\"t\":\"activate_slot\"}") is .None
+    assert parse_ui_event_line("{\"t\":\"click_row\"}") is .None
+    assert parse_ui_event_line("{\"t\":\"unknown_event\"}") is .None
+    assert parse_ui_event_line("{\"t\":123}") is .None
+    assert parse_ui_event_line("{malformed") is .None
+    assert parse_ui_event_line("[1, 2, 3]") is .None
+    assert parse_ui_event_line("{\"t\":\"quit\"} trailing") is .None
+}
+
+test "line_conn_take_lines reassembles chunked lines, strips CRLF, and keeps partial tail" {
+    let conn = LineConn {}
+    conn.inbox.push_str("{\"t\":\"query\",")
+    assert line_conn_take_lines(mut conn).len() == 0u64
+
+    conn.inbox.push_str("\"value\":\"a\"}\r\n{\"t\":\"mo")
+    let l1 = line_conn_take_lines(mut conn)
+    assert l1.len() == 1u64
+    assert l1[0] == "{\"t\":\"query\",\"value\":\"a\"}"
+
+    conn.inbox.push_str("ve\",\"delta\":1,\"wrap\":false}\n{\"t\":\"qu")
+    let l2 = line_conn_take_lines(mut conn)
+    assert l2.len() == 1u64
+    assert l2[0] == "{\"t\":\"move\",\"delta\":1,\"wrap\":false}"
+    assert conn.inbox.len() == 8u64
+
+    // Multi-byte UTF-8 split across chunks before newline
+    conn.inbox.clear()
+    let utf8_line = "{\"t\":\"query\",\"value\":\"café 🚀\"}\n"
+    for i in 0..10u64 {
+        conn.inbox.push_byte(utf8_line.byte(i))
+    }
+    assert line_conn_take_lines(mut conn).len() == 0u64
+    for i in 10..utf8_line.len() {
+        conn.inbox.push_byte(utf8_line.byte(i))
+    }
+    let l3 = line_conn_take_lines(mut conn)
+    assert l3.len() == 1u64
+    assert l3[0] == "{\"t\":\"query\",\"value\":\"café 🚀\"}"
+    assert conn.inbox.len() == 0u64
+
+    line_conn_push_line(mut conn, "{\"t\":\"hide\"}")
+    let out_str = conn.outbox.to_str() catch { std.Malformed { .. } => "" }
+    assert out_str == "{\"t\":\"hide\"}\n"
+}

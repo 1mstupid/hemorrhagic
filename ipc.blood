@@ -137,6 +137,10 @@ pub fn parse_ipc_cmd(raw: str) -> Option<IpcCmd> {
     }
 }
 
+pub fn is_ui_handshake(raw: str) -> bool {
+    parse_ui_event_line(raw) is .Some(.Hello { .. })
+}
+
 // Client side: sends one command line to the running daemon and waits for an "ok" ack.
 // Returns `true` if the daemon handled it, `false` if no live daemon is listening.
 pub fn send_ipc_command(path: str, cmd: str) -> bool needs { std.sys.Unix, std.sys.Net } {
@@ -238,4 +242,16 @@ test "parse_ipc_cmd and CLI args handle scopes, aliases, and hints flag" {
     let a3: Vec<str> = []
     let (s3, h3) = parse_cli_scope_hints(a3.view_of())
     assert (s3 is .Unified) && !h3
+}
+
+test "is_ui_handshake recognizes plain and JSON UI hellos without breaking CLI commands" {
+    assert is_ui_handshake("ui-hello")
+    assert is_ui_handshake("  UI-HELLO\r\n")
+    assert is_ui_handshake("{\"t\":\"ui_hello\",\"disp_w\":1920,\"disp_h\":1080,\"scale\":1}\n")
+    assert is_ui_handshake("{\"t\":\"ui_hello\"}")
+    assert !is_ui_handshake("{\"t\":\"query\",\"value\":\"ui-hello\"}")
+    assert !is_ui_handshake("toggle")
+    assert !is_ui_handshake("show windows")
+    assert !is_ui_handshake("{\"t\":\"ui_hello\"")
+    assert !is_ui_handshake("")
 }
