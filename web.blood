@@ -247,6 +247,44 @@ pub fn normalize_url(raw: str) -> str {
     "https://${t}"
 }
 
+pub fn normalize_dedup_url(url: str) -> str {
+    let t = url.trim().clone()
+    if t.is_empty() { return "" }
+    let low = std.text.ascii_lower_str(t)
+    let (scheme, rest_start) = if low.starts_with("https://") {
+        ("https", 8u64)
+    } else if low.starts_with("http://") {
+        ("http", 7u64)
+    } else {
+        return low
+    }
+    let n = t.len()
+    let auth_end = n
+    for i in rest_start..n {
+        let b = t.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let auth_low = std.text.ascii_lower_str(t[rest_start..auth_end].clone())
+    let suffix_start = n
+    for i in auth_end..n {
+        let b = t.byte(i)
+        if b == 63u8 || b == 35u8 {
+            suffix_start = i
+            break
+        }
+    }
+    let path_end = suffix_start
+    while path_end > auth_end && t.byte(path_end - 1u64) == 47u8 {
+        path_end -= 1u64
+    }
+    let path = t[auth_end..path_end]
+    let suffix = t[suffix_start..n]
+    "${scheme}://${auth_low}${path}${suffix}"
+}
+
 pub fn domain_of(url: str) -> str {
     let low = std.text.ascii_lower_str(url)
     if low.starts_with("magnet:") { return "Magnet Link" }
@@ -422,4 +460,17 @@ test "explicit URLs stay synchronous while bare domains extract strictly for asy
     let wm = build_confirmed_domain_match("comix.st/manga/1")
     assert wm.is_direct_url && wm.title == "comix.st" && wm.url == "https://comix.st/manga/1"
     assert match_web_direct("yt rust") is .Some(m) && m.bang_name == "YouTube"
+}
+
+test "normalize_dedup_url lowercases scheme/host, strips trailing path slashes, and preserves path/query case" {
+    assert normalize_dedup_url("https://www.reddit.com/r/unixporn/") == "https://www.reddit.com/r/unixporn"
+    assert normalize_dedup_url("HTTPS://WWW.REDDIT.COM/r/unixporn///") == "https://www.reddit.com/r/unixporn"
+    assert normalize_dedup_url("https://MonkeyType.com/") == "https://monkeytype.com"
+    assert normalize_dedup_url("https://monkeytype.com") == "https://monkeytype.com"
+    assert normalize_dedup_url("https://Reddit.com/r/unixporn/?sort=hot") == "https://reddit.com/r/unixporn?sort=hot"
+    assert normalize_dedup_url("https://reddit.com/r/unixporn?sort=hot") == "https://reddit.com/r/unixporn?sort=hot"
+    assert normalize_dedup_url("https://Example.com/docs/#intro") == "https://example.com/docs#intro"
+    assert normalize_dedup_url("https://YouTube.com/watch?v=AbCd") != normalize_dedup_url("https://youtube.com/watch?v=abcd")
+    assert normalize_dedup_url("https://Example.com/CasePath/") == "https://example.com/CasePath"
+    assert normalize_dedup_url("  mailto:User@Example.COM ") == "mailto:user@example.com"
 }
