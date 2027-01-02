@@ -888,14 +888,7 @@ priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
             recompute(mut s)
             cmds.focus(search_field_id())
         }
-        .CycleScope { reverse } => {
-            s.last_j_ns = 0u64
-            s.hint_mode = false
-            s.file_root = ""
-            s.status_msg = ""
-            s.scope = cycle_scope(s.scope, reverse)
-            if s.scope is .Unified { s.peek_open = false }
-            recompute(mut s)
+        .CycleScope { .. } => {
             cmds.focus(search_field_id())
         }
         .DrillIn => {

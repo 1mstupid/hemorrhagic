@@ -121,44 +121,7 @@ pub fn resolve_mode(scope: QueryMode, raw: str) -> (QueryMode, str) {
     (scope, trimmed.clone())
 }
 
-// Tab / Shift+Tab scope rotation across primary launcher modes.
-pub fn cycle_scope(cur: QueryMode, reverse: bool) -> QueryMode {
-    if !reverse {
-        match cur {
-            .Unified => .Windows
-            .Windows => .Tabs
-            .Tabs => .Files
-            .Files => .Bookmarks
-            .Bookmarks => .Apps
-            .Apps => .Music
-            .Music => .Actions
-            .Actions => .Clipboard
-            .Clipboard => .Processes
-            .Processes => .Emoji
-            .Emoji => .Shell
-            .Shell => .Unified
-            .Ophelia => .Unified
-            .PathBrowse => .Unified
-        }
-    } else {
-        match cur {
-            .Unified => .Shell
-            .Shell => .Emoji
-            .Emoji => .Processes
-            .Processes => .Clipboard
-            .Clipboard => .Actions
-            .Actions => .Music
-            .Music => .Apps
-            .Apps => .Bookmarks
-            .Bookmarks => .Files
-            .Files => .Tabs
-            .Tabs => .Windows
-            .Windows => .Unified
-            .Ophelia => .Unified
-            .PathBrowse => .Files
-        }
-    }
-}
+priv const DNS_MAX_SLOT: u64 = 7u64 // VISIBLE_ROWS - 1: keep DNS site visible on page 1 without stealing #1
 
 pub fn scope_label(mode: QueryMode, browsing: bool) -> str {
     if browsing { return "dir" }
@@ -884,6 +847,247 @@ pub fn rank_scoped(
     rank_scoped_with_root(mut m, idx, scope, "", raw_query, path_entries, now_sec, limit)
 }
 
+priv fn build_suppressed_app_set(windows: [Entry], class_apps: Map<str, u64>) -> Set<u64> {
+    let suppressed: Set<u64> = Set.new()
+    for w in windows {
+        if match_window_app_index(w, class_apps) is .Some(app_ix) {
+            suppressed.insert(app_ix)
+        }
+    }
+    suppressed
+}
+
+priv fn collect_unified_windows_topk(
+    mut m: fuzzy.Matcher,
+    windows: [Entry],
+    apps: [Entry],
+    class_apps: Map<str, u64>,
+    frec: Frecency,
+    pick_key: str,
+    now_sec: i64,
+    term: str,
+    needle_bytes: [u8],
+    needle_low: str,
+    kind_bonus: i64,
+    min_score: i64,
+    cap: u64,
+    mut top: Vec<ScoreRef>,
+) {
+    let tokens = split_file_tokens(term)
+    let has_pick = !pick_key.is_empty()
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let best_opt = score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), w, kind_bonus)
+        let app_key = ""
+        if match_window_app_index(w, class_apps) is .Some(app_ix) && app_ix < apps.len() {
+            let app = apps[app_ix]
+            app_key = frecency_key(app)
+            if score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), app, kind_bonus) is .Some(a_sc) {
+                best_opt = match best_opt {
+                    .Some(w_sc) => .Some(if a_sc > w_sc { a_sc } else { w_sc })
+                    .None => .Some(a_sc)
+                }
+            }
+        }
+        if best_opt is .Some(sc0) {
+            let fb = frecency_bonus_for_key(frec, app_key, now_sec)
+            let pb = if has_pick && !app_key.is_empty() && app_key == pick_key { 500i64 } else { 0i64 }
+            let sc = sc0 + fb + pb
+            if sc >= min_score {
+                topk_push(mut top, cap, ScoreRef { bucket: 0u8, idx: i, score: sc, title_len: w.title.len() })
+            }
+        }
+    }
+}
+
+priv fn collect_apps_filtered_topk(
+    mut m: fuzzy.Matcher,
+    apps: [Entry],
+    suppressed: Set<u64>,
+    frec: Frecency,
+    pick_key: str,
+    now_sec: i64,
+    term: str,
+    needle_bytes: [u8],
+    needle_low: str,
+    kind_bonus: i64,
+    min_score: i64,
+    cap: u64,
+    mut top: Vec<ScoreRef>,
+) {
+    let tokens = split_file_tokens(term)
+    let has_pick = !pick_key.is_empty()
+    for i in 0..apps.len() {
+        if suppressed.contains(i) { continue }
+        let e = apps[i]
+        if score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), e, kind_bonus) is .Some(sc0) {
+            let key = frecency_key(e)
+            let fb = frecency_bonus_for_key(frec, key, now_sec)
+            let pb = if has_pick && key == pick_key { 500i64 } else { 0i64 }
+            let sc = sc0 + fb + pb
+            if sc >= min_score {
+                topk_push(mut top, cap, ScoreRef { bucket: 1u8, idx: i, score: sc, title_len: e.title.len() })
+            }
+        }
+    }
+}
+
+priv fn insert_dns_entry_clamped(mut out: Vec<Entry>, move web_e: Entry, limit: u64) {
+    if limit == 0u64 { return }
+    let max_slot = if DNS_MAX_SLOT < limit { DNS_MAX_SLOT } else { limit - 1u64 }
+    let ins_pos = if out.len() < max_slot { out.len() } else { max_slot }
+    let next: Vec<Entry> = Vec.with_capacity(if out.len() + 1u64 < limit { out.len() + 1u64 } else { limit })
+    for i in 0..ins_pos {
+        next.push(out[i].clone())
+    }
+    next.push(move web_e)
+    for i in ins_pos..out.len() {
+        if next.len() >= limit { break }
+        next.push(out[i].clone())
+    }
+    out = move next
+}
+
+priv fn maybe_dns_confirmed_entry(term: str, dns_confirmed_host: str) -> Option<Entry> {
+    if dns_confirmed_host.is_empty() { return .None }
+    let .Some(cand) = extract_bare_domain_candidate(term) else { return .None }
+    if cand != dns_confirmed_host { return .None }
+    let wm = build_confirmed_domain_match(term)
+    .Some(make_entry(.Web, wm.title, wm.subtitle, wm.url, term.clone(), term, false, 0u64, false))
+}
+
+priv fn score_shell_str(
+    mut m: fuzzy.Matcher,
+    needle_bytes: [u8],
+    needle_low: str,
+    tokens: [FileTok],
+    cmd: str,
+    base_bonus: i64,
+) -> Option<i64> {
+    let cmd_bytes = std.bytes.of_str(cmd)
+    let cmd_low = std.text.ascii_lower_str(cmd)
+    let score: i64 = 0i64
+    let bonus: i64 = base_bonus
+    if tokens.len() > 1u64 {
+        for ti in 0..tokens.len() {
+            let tok = tokens[ti]
+            let .Some(hs) = m.score_only(tok.bytes.view_of(), cmd_bytes.view_of()) else {
+                return .None
+            }
+            score += hs
+            if cmd_low.contains(tok.low) {
+                bonus += 140i64
+            }
+        }
+        if cmd_low.starts_with(needle_low) {
+            bonus += 500i64
+        } else if cmd_low.contains(needle_low) {
+            bonus += 260i64
+        }
+    } else {
+        let .Some(hs) = m.score_only(needle_bytes, cmd_bytes.view_of()) else {
+            return .None
+        }
+        score = hs
+        if cmd_low.starts_with(needle_low) {
+            bonus += 480i64
+        } else if contains_word_boundary(cmd_low, needle_low) {
+            bonus += 280i64
+        } else if cmd_low.contains(needle_low) {
+            bonus += 180i64
+        }
+    }
+    .Some(score + bonus)
+}
+
+priv fn rank_shell_scope(
+    mut m: fuzzy.Matcher,
+    idx: Index,
+    term: str,
+    path_entries: [Entry],
+    now_sec: i64,
+    limit: u64,
+) -> Vec<Entry> {
+    if limit == 0u64 { return [] }
+    if term.is_empty() {
+        let cap = if idx.shell_history.len() > limit { limit } else { idx.shell_history.len() }
+        let out: Vec<Entry> = Vec.with_capacity(cap)
+        for i in 0..cap {
+            let cmd = idx.shell_history[i]
+            out.push(make_entry(.Shell, cmd.clone(), "history", cmd.clone(), "", cmd, false, 0u64, false))
+        }
+        return out
+    }
+
+    let out: Vec<Entry> = Vec.with_capacity(limit)
+    out.push(make_entry(.Shell, term.clone(), "sh -c", term.clone(), "", term, false, 0u64, false))
+    if limit <= 1u64 { return out }
+    let rem = limit - 1u64
+
+    if split_shell_path_arg(term, idx.home) is .Some(pa) && path_entries.len() > 0u64 {
+        let chosen: Vec<Entry> = if pa.filter.is_empty() {
+            let cap = if path_entries.len() > rem { rem } else { path_entries.len() }
+            let list: Vec<Entry> = Vec.with_capacity(cap)
+            for i in 0..cap { list.push(path_entries[i].clone()) }
+            list
+        } else {
+            let nb = std.bytes.of_str(pa.filter)
+            let nl = std.text.ascii_lower_str(pa.filter)
+            let top: Vec<ScoreRef> = Vec.with_capacity(rem)
+            collect_files_topk(mut m, 9u8, path_entries, idx.frecency, "", now_sec, pa.filter, nb.view_of(), nl, 0i64, -100000i64, rem, mut top)
+            materialize_refs(top.view_of(), idx, path_entries)
+        }
+        for e in chosen {
+            if out.len() >= limit { break }
+            let cmd = format_shell_completion_cmd(pa, e.title, e.is_dir)
+            if cmd == term { continue }
+            let sub = if e.is_dir { "dir" } else { "path" }
+            out.push(make_entry(.Shell, cmd.clone(), move sub, cmd.clone(), "", cmd, e.is_dir, 0u64, false))
+        }
+        return out
+    }
+
+    let nb = std.bytes.of_str(term)
+    let nl = std.text.ascii_lower_str(term)
+    let tokens = split_file_tokens(term)
+    let cap_pool = rem * 2u64 + 4u64
+    let top: Vec<ScoreRef> = Vec.with_capacity(cap_pool)
+
+    for i in 0..idx.shell_history.len() {
+        let cmd = idx.shell_history[i]
+        if cmd == term { continue }
+        let mru = if i < 90u64 { ((90u64 - i) * 2u64).to_i64() } else { 0i64 }
+        if score_shell_str(mut m, nb.view_of(), nl, tokens.view_of(), cmd, 240i64 + mru) is .Some(sc) {
+            topk_push(mut top, cap_pool, ScoreRef { bucket: 0u8, idx: i, score: sc, title_len: cmd.len() })
+        }
+    }
+
+    if !term.contains(" ") {
+        for i in 0..idx.path_bins.len() {
+            let bin = idx.path_bins[i]
+            if bin == term { continue }
+            if score_shell_str(mut m, nb.view_of(), nl, tokens.view_of(), bin, 120i64) is .Some(sc) {
+                topk_push(mut top, cap_pool, ScoreRef { bucket: 1u8, idx: i, score: sc, title_len: bin.len() })
+            }
+        }
+    }
+
+    let seen: Set<str> = Set.new()
+    seen.insert(term.clone())
+    for r in top {
+        if out.len() >= limit { break }
+        let (cmd, sub) = if r.bucket == 0u8 {
+            (idx.shell_history[r.idx].clone(), "history")
+        } else {
+            (idx.path_bins[r.idx].clone(), "bin")
+        }
+        if seen.contains(cmd) { continue }
+        seen.insert(cmd.clone())
+        out.push(make_entry(.Shell, cmd.clone(), move sub, cmd.clone(), "", cmd, false, 0u64, false))
+    }
+    out
+}
+
 pub fn rank_scoped_with_root(
     mut m: fuzzy.Matcher,
     idx: Index,
@@ -894,14 +1098,26 @@ pub fn rank_scoped_with_root(
     now_sec: i64,
     limit: u64,
 ) -> Vec<Entry> {
+    rank_scoped_full(mut m, idx, scope, file_root, raw_query, path_entries, "", now_sec, limit)
+}
+
+pub fn rank_scoped_full(
+    mut m: fuzzy.Matcher,
+    idx: Index,
+    scope: QueryMode,
+    file_root: str,
+    raw_query: str,
+    path_entries: [Entry],
+    dns_confirmed_host: str,
+    now_sec: i64,
+    limit: u64,
+) -> Vec<Entry> {
     let (mode, term) = resolve_mode(scope, raw_query)
     let pick_key = query_pick_key(idx.frecency, std.text.ascii_lower_str(raw_query.trim()))
 
     match mode {
         .Shell => {
-            if term.is_empty() { return [] }
-            let e = make_entry(.Shell, term.clone(), "sh -c", term.clone(), "", term, false, 0u64, false)
-            return [move e]
+            return rank_shell_scope(mut m, idx, term, path_entries, now_sec, limit)
         }
         .Ophelia => {
             if term.is_empty() {
@@ -1003,7 +1219,9 @@ pub fn rank_scoped_with_root(
                 return top_by_frecency(idx.bookmarks.view_of(), idx.frecency, now_sec, limit)
             }
             let out: Vec<Entry> = []
+            let has_direct_web = false
             if match_web_direct_with(term, idx.user_bangs.view_of()) is .Some(wm) {
+                has_direct_web = true
                 let extra = if wm.is_direct_url { term.clone() } else { "" }
                 out.push(make_entry(.Web, wm.title, wm.subtitle, wm.url, extra, term, false, 0u64, false))
             }
@@ -1014,6 +1232,11 @@ pub fn rank_scoped_with_root(
             collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 120i64, -100000i64, rem, mut top)
             let ranked = materialize_refs(top.view_of(), idx, path_entries)
             for r in ranked { out.push(r.clone()) }
+            if !has_direct_web {
+                if maybe_dns_confirmed_entry(term, dns_confirmed_host) is .Some(dns_e) {
+                    insert_dns_entry_clamped(mut out, move dns_e, limit)
+                }
+            }
             return out
         }
         .Apps => {
@@ -1085,6 +1308,8 @@ pub fn rank_scoped_with_root(
         .Unified => ()
     }
 
+    let suppressed_apps = build_suppressed_app_set(idx.windows.view_of(), idx.class_apps)
+
     if term.is_empty() {
         if idx.pins.len() > 0u64 {
             return pins_as_entries(idx.pins.view_of(), idx.home, limit)
@@ -1095,7 +1320,13 @@ pub fn rank_scoped_with_root(
             out.push(w.clone())
         }
         let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
-        for a in top_by_frecency(idx.apps.view_of(), idx.frecency, now_sec, rem) {
+        let non_running_apps: Vec<Entry> = []
+        for i in 0..idx.apps.len() {
+            if !suppressed_apps.contains(i) {
+                non_running_apps.push(idx.apps[i].clone())
+            }
+        }
+        for a in top_by_frecency(non_running_apps.view_of(), idx.frecency, now_sec, rem) {
             out.push(a.clone())
         }
         return out
@@ -1114,8 +1345,8 @@ pub fn rank_scoped_with_root(
     let rem = if limit > out.len() { limit - out.len() } else { 0u64 }
     let top: Vec<ScoreRef> = Vec.with_capacity(rem)
 
-    collect_topk(mut m, 0u8, idx.windows.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 320i64, 10i64, rem, mut top)
-    collect_topk(mut m, 1u8, idx.apps.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 280i64, 10i64, rem, mut top)
+    collect_unified_windows_topk(mut m, idx.windows.view_of(), idx.apps.view_of(), idx.class_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 320i64, 10i64, rem, mut top)
+    collect_apps_filtered_topk(mut m, idx.apps.view_of(), suppressed_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 280i64, 10i64, rem, mut top)
     if term.len() >= 2u64 {
         collect_topk(mut m, 2u8, idx.tabs.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 220i64, 20i64, rem, mut top)
         collect_topk(mut m, 3u8, idx.bookmarks.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 180i64, 20i64, rem, mut top)
@@ -1129,7 +1360,15 @@ pub fn rank_scoped_with_root(
         out.push(r.clone())
     }
 
-    if !has_direct_web && term.len() >= 2u64 && out.len() < limit {
+    let has_dns_web = false
+    if !has_direct_web {
+        if maybe_dns_confirmed_entry(term, dns_confirmed_host) is .Some(dns_e) {
+            insert_dns_entry_clamped(mut out, move dns_e, limit)
+            has_dns_web = true
+        }
+    }
+
+    if !has_direct_web && !has_dns_web && term.len() >= 2u64 && out.len() < limit {
         let fb = fallback_search(term)
         out.push(make_entry(.Web, fb.title, fb.subtitle, fb.url, "", term, false, 0u64, false))
     }
@@ -1205,13 +1444,109 @@ test "rank_scoped prioritizes exact matches and explicit Ctrl scopes cleanly" {
     idx.pins = [PinItem { kind: "app", title: "Ghostty", subtitle: "Terminal", value: "ghostty", extra: "ghostty.desktop" }]
     let r_pins = rank_scoped(mut m, idx, .Unified, "", [], 0i64, 10u64)
     assert r_pins.len() == 1u64 && r_pins[0].title == "Ghostty"
+}
 
-    assert cycle_scope(.Unified, false) is .Windows
-    assert cycle_scope(.Apps, false) is .Music
-    assert cycle_scope(.Music, false) is .Actions
-    assert cycle_scope(.Actions, false) is .Clipboard
-    assert cycle_scope(.Clipboard, false) is .Processes
-    assert cycle_scope(.Windows, true) is .Unified
+test "Unified deduplicates open Windows against Apps, inherits metadata/frecency, and keeps Ctrl+d full" {
+    let ca: Map<str, u64> = Map.new()
+    ca.insert("alacritty", 0u64)
+    ca.insert("helium", 1u64)
+    let frec = Frecency {}
+    let alac_app = make_entry(.App, "Alacritty", "Terminal", "alacritty", "Alacritty.desktop", "Alacritty Terminal shell console", false, 0u64, false)
+    let hel_app = make_entry(.App, "Helium", "Web Browser", "helium", "helium.desktop", "Helium Web Browser", false, 0u64, false)
+    frecency_record(mut frec, alac_app, 1000i64)
+    frecency_record_query(mut frec, "term", alac_app)
+
+    let idx = Index {
+        home: "/home/waltz"
+        apps: [alac_app, hel_app]
+        class_apps: ca
+        windows: [
+            make_entry(.Window, "nvim", "Alacritty · ws 1", "aaa", "Alacritty", "nvim Alacritty ws1", false, 0u64, false),
+            make_entry(.Window, "htop", "Alacritty · ws 2", "bbb", "Alacritty", "htop Alacritty ws2", false, 0u64, false),
+        ]
+        frecency: frec
+    }
+    let m = fuzzy.Matcher.new(.Insensitive)
+
+    // Typing "terminal" finds both running Alacritty windows via inherited App metadata and suppresses .App duplicate
+    let r_term = rank_scoped_full(mut m, idx, .Unified, "", "terminal", [], "", 1000i64, 10u64)
+    assert r_term.len() >= 2u64
+    assert (r_term[0].kind is .Window) && (r_term[1].kind is .Window)
+    for e in r_term {
+        assert !((e.kind is .App) && e.value == "alacritty")
+    }
+
+    // Non-running app (Helium) still appears in Unified
+    let r_hel = rank_scoped_full(mut m, idx, .Unified, "", "helium", [], "", 1000i64, 10u64)
+    assert r_hel.len() >= 1u64 && (r_hel[0].kind is .App) && r_hel[0].title == "Helium"
+
+    // Explicit .Apps scope (Ctrl+d) NEVER suppresses running apps
+    let r_apps = rank_scoped_full(mut m, idx, .Apps, "", "alac", [], "", 1000i64, 10u64)
+    assert r_apps.len() == 1u64 && (r_apps[0].kind is .App) && r_apps[0].title == "Alacritty"
+}
+
+test "DNS-confirmed bare domains appear below local matches, clamped within page 1, and #1 when no local matches" {
+    let f_arena = std.bytes.Bytes.new()
+    let f_recs: Vec<FileRec> = [
+        make_file_rec(mut f_arena, "Projects/demo/main.rs", false, 2u64, false),
+    ]
+    for i in 0..10u64 {
+        f_recs.push(make_file_rec(mut f_arena, "Projects/p${i}/main.rs", false, 2u64, false))
+    }
+    let idx = Index {
+        home: "/home/waltz"
+        file_arena: move f_arena
+        files: move f_recs
+    }
+    let m = fuzzy.Matcher.new(.Insensitive)
+
+    // No local matches -> confirmed comix.st lands at index 0
+    let r_comix = rank_scoped_full(mut m, idx, .Unified, "", "comix.st", [], "comix.st", 0i64, 12u64)
+    assert r_comix.len() >= 1u64 && (r_comix[0].kind is .Web) && r_comix[0].value == "https://comix.st"
+
+    // Unconfirmed comix.st -> only DuckDuckGo fallback, not direct URL
+    let r_unconf = rank_scoped_full(mut m, idx, .Unified, "", "comix.st", [], "", 0i64, 12u64)
+    assert r_unconf.len() == 1u64 && r_unconf[0].subtitle == "Search DuckDuckGo"
+
+    // 11 matching local main.rs files -> local files stay rows 0..6, confirmed https://main.rs clamped at row 7 (page 1)
+    let r_main = rank_scoped_full(mut m, idx, .Unified, "", "main.rs", [], "main.rs", 0i64, 12u64)
+    assert r_main.len() >= 8u64
+    assert r_main[0].kind is .File
+    assert (r_main[7].kind is .Web) && r_main[7].value == "https://main.rs"
+}
+
+test "Shell scope ranks MRU history when empty, keeps raw command at row 0, and ranks history, PATH, and path args" {
+    let idx = Index {
+        home: "/home/waltz"
+        shell_history: ["nixos-rebuild switch --flake .", "git status", "mpv ~/Videos/a.mkv"]
+        path_bins: ["git", "grep", "nixos-rebuild", "nvim"]
+    }
+    let m = fuzzy.Matcher.new(.Insensitive)
+
+    // Empty shell query shows MRU history
+    let r_empty = rank_scoped_full(mut m, idx, .Shell, "", "", [], "", 0i64, 10u64)
+    assert r_empty.len() == 3u64 && r_empty[0].value == "nixos-rebuild switch --flake ."
+
+    // Non-empty query keeps exact typed command at row 0, followed by history + PATH (deduped)
+    let r_nix = rank_scoped_full(mut m, idx, .Shell, "", "nix", [], "", 0i64, 10u64)
+    assert r_nix.len() >= 3u64
+    assert r_nix[0].value == "nix" && r_nix[0].subtitle == "sh -c"
+    assert r_nix[1].value == "nixos-rebuild switch --flake ."
+    assert r_nix[2].value == "nixos-rebuild"
+
+    // Exact match in history/PATH is not duplicated under row 0
+    let r_exact = rank_scoped_full(mut m, idx, .Shell, "", "git status", [], "", 0i64, 10u64)
+    assert r_exact.len() == 1u64 && r_exact[0].value == "git status"
+
+    // Path argument completion uses path_entries and keeps raw command at row 0
+    let dir_entries: Vec<Entry> = [
+        make_entry(.Dir, "Videos", "~", "/home/waltz/Videos", "~", "Videos", true, 1u64, false),
+        make_entry(.File, "notes.txt", "~", "/home/waltz/notes.txt", "~", "notes.txt", false, 1u64, false),
+    ]
+    let r_path = rank_scoped_full(mut m, idx, .Shell, "", "mpv ~/Vid", dir_entries.view_of(), "", 0i64, 10u64)
+    assert r_path.len() == 2u64
+    assert r_path[0].value == "mpv ~/Vid"
+    assert r_path[1].value == "mpv ~/Videos/" && r_path[1].subtitle == "dir"
 }
 
 test "broot-style file search handles slash paths, multi-token AND, dotfiles, and query learning" {
