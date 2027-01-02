@@ -1001,9 +1001,9 @@ pub fn sync_image_popout(
 
 test "compute_popout_origin places popout right of centered launcher and flips on narrow displays" {
     let (lx, ly) = compute_popout_origin(1920.0, 1080.0)
-    assert lx == 1224i32 && ly == 236i32
+    assert lx == 1224i32 && ly == 228i32
     let (nx, ny) = compute_popout_origin(1024.0, 768.0)
-    assert nx == 0i32 && ny == 80i32
+    assert nx == 0i32 && ny == 72i32
 }
 
 test "wrap_preview_text wraps long paragraphs, unbroken URLs, and truncates cleanly" {

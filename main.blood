@@ -12,7 +12,7 @@ namespace hemorrhagic
 //   - `hemorrhagic --bench`  : live corpus indexing + 1,000-query microsecond benchmark
 
 pub const PANEL_W: f32 = 608.0
-pub const PANEL_H: f32 = 608.0
+pub const PANEL_H: f32 = 624.0
 pub const SHADOW_X: f32 = 26.0
 pub const SHADOW_TOP: f32 = 20.0
 pub const VISIBLE_ROWS: u64 = 8u64
@@ -619,13 +619,18 @@ pub fn visible_inline_section_headers(results: [Entry], scroll_off: u64, visible
     out
 }
 
+pub fn should_show_inline_sections(panel_open: bool, eff_mode: QueryMode, eff_term: str) -> bool {
+    panel_open && (eff_mode is .Unified) && !eff_term.is_empty()
+}
+
 priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     let p = s.pal
-    let (eff_mode, _) = resolve_mode(s.scope, s.query)
+    let (eff_mode, eff_term) = resolve_mode(s.scope, s.query)
     let panel_open = is_panel_open(s)
-    let showing_pins = panel_open && s.file_root.is_empty() && (eff_mode is .Unified) && s.query.is_empty() && s.idx.pins.len() > 0u64
-    let show_inline_sections = panel_open && (eff_mode is .Unified) && !s.query.is_empty()
-    let sec_lbl = section_title(eff_mode, s.file_root, s.idx.home, showing_pins, s.query.is_empty())
+    let term_empty = eff_term.is_empty()
+    let showing_pins = panel_open && s.file_root.is_empty() && (eff_mode is .Unified) && term_empty && s.idx.pins.len() > 0u64
+    let show_inline_sections = should_show_inline_sections(panel_open, eff_mode, eff_term)
+    let sec_lbl = section_title(eff_mode, s.file_root, s.idx.home, showing_pins, term_empty)
 
     // Transparent outer wrapper with margin so the card's soft Gaussian drop shadow never clips.
     let root_style = v.style(ui.Style {
@@ -694,7 +699,7 @@ priv fn draw_launcher(s: AppState, mut v: ui.View<Msg>) {
     })
     let inline_sec_first = sec_wrap
     let inline_sec_next = v.style(ui.Style {
-        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 2.0, specified: true }
+        pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 2.0, specified: true }
     })
     let sec_style = v.style(ui.Style {
         color: .Some(p.muted)
@@ -2473,4 +2478,43 @@ test "visible_inline_section_headers emits top and boundary labels while scrolli
         let _ = on_msg(mut st, Msg.ActivateSlot { slot: 1u64 }, ui.Cmds.new())
         assert st.should_exec is .Some(chosen) && chosen.title == "B1"
     }
+}
+
+test "whitespace-only Unified query keeps Pinned/Recent header and 8 simultaneous sections have PANEL_H headroom" {
+    let (eff_mode, eff_term) = resolve_mode(.Unified, "   ")
+    assert eff_mode is .Unified && eff_term.is_empty()
+    assert !should_show_inline_sections(true, eff_mode, eff_term)
+    assert should_show_inline_sections(true, .Unified, "test")
+    assert !should_show_inline_sections(true, .Files, "test")
+    assert section_title(eff_mode, "", "/home/waltz", true, eff_term.is_empty()) == "Pinned"
+    assert section_title(eff_mode, "", "/home/waltz", false, eff_term.is_empty()) == "Recent"
+
+    // Worst-case 8 simultaneous sections (8 headers + 8 rows) require >= 624px panel height
+    let eight: Vec<Entry> = [
+        make_entry(.Window, "W", "cls · ws 1", "w1", "cls", "W", false, 0u64, false),
+        make_entry(.App, "A", "App", "a", "a.desktop", "A", false, 0u64, false),
+        make_entry(.Tab, "T", "t.dev", "t1", "https://t.dev", "T", false, 0u64, false),
+        make_entry(.Bookmark, "B", "b.dev", "https://b.dev", "b.dev", "B", false, 0u64, false),
+        make_entry(.File, "F", "~", "/home/waltz/F", "~", "F", false, 1u64, false),
+        make_entry(.Music, "M", "Art", "m.flac", "Art", "M", false, 0u64, false),
+        make_entry(.Action, "Act", "act", "true", "act", "Act", false, 0u64, false),
+        make_entry(.Web, "Web", "Search DuckDuckGo", "https://duckduckgo.com/?q=x", "", "x", false, 0u64, false),
+    ]
+    let hdrs = visible_inline_section_headers(eight.view_of(), 0u64, VISIBLE_ROWS)
+    assert hdrs.len() == 8u64
+    assert PANEL_H >= 624.0
+    let st8 = AppState {
+        pal: Palette {}
+        idx: Index { home: "/home/waltz" }
+        matcher: fuzzy.Matcher.new(.Insensitive)
+        scope: .Unified
+        query: "x"
+        results: move eight
+        visible: true
+    }
+    let scene8: ui.Scene<Msg> = ui.Scene.new(PANEL_W, PANEL_H)
+    let fake8 = ui.FakeShell {}
+    let text8 = ui.OutlineText {}
+    let kind8 = scene8.step_outline_with(st8, mut fake8, text8, draw_launcher)
+    assert !(kind8 is ui.engine.FrameKind.Idle)
 }

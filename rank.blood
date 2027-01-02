@@ -949,23 +949,29 @@ pub fn unified_section_label(kind: EntryKind) -> str {
     }
 }
 
-priv fn build_bookmark_url_map(bookmarks: [Entry]) -> Map<str, u64> {
-    let m: Map<str, u64> = Map.new()
-    for i in 0..bookmarks.len() {
-        let nu = normalize_dedup_url(bookmarks[i].value)
-        if !nu.is_empty() && !m.contains(nu) {
-            m.insert(move nu, i)
+priv fn build_bookmark_url_map(bmk_norms: [str]) -> Map<str, Vec<u64>> {
+    let m: Map<str, Vec<u64>> = Map.new()
+    for i in 0..bmk_norms.len() {
+        let nu = bmk_norms[i]
+        if nu.is_empty() { continue }
+        if m.contains(nu) {
+            let existing = m.get(nu) catch { NotFound {} => [] }
+            let next: Vec<u64> = Vec.with_capacity(existing.len() + 1u64)
+            for ix in existing { next.push(ix) }
+            next.push(i)
+            m.insert(nu.clone(), move next)
+        } else {
+            m.insert(nu.clone(), [i])
         }
     }
     m
 }
 
-priv fn build_open_tab_url_set(tabs: [Entry]) -> Set<str> {
+priv fn build_open_tab_url_set(tab_norms: [str]) -> Set<str> {
     let s: Set<str> = Set.new()
-    for t in tabs {
-        let nu = normalize_dedup_url(t.extra)
+    for nu in tab_norms {
         if !nu.is_empty() {
-            s.insert(move nu)
+            s.insert(nu.clone())
         }
     }
     s
@@ -987,8 +993,9 @@ priv fn results_contain_url(entries: [Entry], url: str) -> bool {
 priv fn collect_unified_tabs_topk(
     mut m: fuzzy.Matcher,
     tabs: [Entry],
+    tab_norms: [str],
     bookmarks: [Entry],
-    bmk_by_url: Map<str, u64>,
+    bmk_by_url: Map<str, Vec<u64>>,
     frec: Frecency,
     pick_key: str,
     now_sec: i64,
@@ -1007,14 +1014,19 @@ priv fn collect_unified_tabs_topk(
         let t = tabs[i]
         let best_opt = score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), t, kind_bonus)
         let tab_key = frecency_key(t)
-        let bmk_key = ""
-        if has_bmk_map {
-            let norm_u = normalize_dedup_url(t.extra)
+        let best_fb = frecency_bonus_for_key(frec, tab_key, now_sec)
+        let matched_pick = has_pick && !tab_key.is_empty() && tab_key == pick_key
+        if has_bmk_map && i < tab_norms.len() {
+            let norm_u = tab_norms[i]
             if !norm_u.is_empty() && bmk_by_url.contains(norm_u) {
-                let b_ix = bmk_by_url.get(norm_u) catch { NotFound {} => bookmarks.len() }
-                if b_ix < bookmarks.len() {
+                let b_list = bmk_by_url.get(norm_u) catch { NotFound {} => [] }
+                for b_ix in b_list {
+                    if b_ix >= bookmarks.len() { continue }
                     let b = bookmarks[b_ix]
-                    bmk_key = frecency_key(b)
+                    let bk = frecency_key(b)
+                    let fb_b = frecency_bonus_for_key(frec, bk, now_sec)
+                    if fb_b > best_fb { best_fb = fb_b }
+                    if has_pick && !bk.is_empty() && bk == pick_key { matched_pick = true }
                     if score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), b, kind_bonus) is .Some(b_sc) {
                         best_opt = match best_opt {
                             .Some(t_sc) => .Some(if b_sc > t_sc { b_sc } else { t_sc })
@@ -1025,15 +1037,8 @@ priv fn collect_unified_tabs_topk(
             }
         }
         if best_opt is .Some(sc0) {
-            let fb_t = frecency_bonus_for_key(frec, tab_key, now_sec)
-            let fb_b = frecency_bonus_for_key(frec, bmk_key, now_sec)
-            let fb = if fb_b > fb_t { fb_b } else { fb_t }
-            let pb = if has_pick && ((!tab_key.is_empty() && tab_key == pick_key) || (!bmk_key.is_empty() && bmk_key == pick_key)) {
-                500i64
-            } else {
-                0i64
-            }
-            let sc = sc0 + fb + pb
+            let pb = if matched_pick { 500i64 } else { 0i64 }
+            let sc = sc0 + best_fb + pb
             if sc >= min_score {
                 topk_push(mut top, cap, ScoreRef { bucket: 2u8, idx: i, score: sc, title_len: t.title.len() })
             }
@@ -1044,6 +1049,7 @@ priv fn collect_unified_tabs_topk(
 priv fn collect_bookmarks_filtered_topk(
     mut m: fuzzy.Matcher,
     bookmarks: [Entry],
+    bmk_norms: [str],
     open_tab_urls: Set<str>,
     frec: Frecency,
     pick_key: str,
@@ -1060,8 +1066,8 @@ priv fn collect_bookmarks_filtered_topk(
     let has_pick = !pick_key.is_empty()
     let has_tabs = open_tab_urls.len() > 0u64
     for i in 0..bookmarks.len() {
+        if has_tabs && i < bmk_norms.len() && open_tab_urls.contains(bmk_norms[i]) { continue }
         let e = bookmarks[i]
-        if has_tabs && open_tab_urls.contains(normalize_dedup_url(e.value)) { continue }
         if score_entry(mut m, needle_bytes, needle_low, tokens.view_of(), e, kind_bonus) is .Some(sc0) {
             let key = frecency_key(e)
             let fb = frecency_bonus_for_key(frec, key, now_sec)
@@ -1506,18 +1512,26 @@ pub fn rank_scoped_full(
     collect_unified_windows_topk(mut m, idx.windows.view_of(), idx.apps.view_of(), idx.class_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 320i64, 10i64, sec_cap, mut top_win)
     collect_apps_filtered_topk(mut m, idx.apps.view_of(), suppressed_apps, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 280i64, 10i64, sec_cap, mut top_app)
     if term.len() >= 2u64 {
-        let bmk_by_url = if idx.tabs.len() > 0u64 && idx.bookmarks.len() > 0u64 {
-            build_bookmark_url_map(idx.bookmarks.view_of())
+        let tab_norms: Vec<str> = []
+        let bmk_norms: Vec<str> = []
+        if idx.tabs.len() > 0u64 && idx.bookmarks.len() > 0u64 {
+            tab_norms = Vec.with_capacity(idx.tabs.len())
+            for t in idx.tabs { tab_norms.push(normalize_dedup_url(t.extra)) }
+            bmk_norms = Vec.with_capacity(idx.bookmarks.len())
+            for b in idx.bookmarks { bmk_norms.push(normalize_dedup_url(b.value)) }
+        }
+        let bmk_by_url = if bmk_norms.len() > 0u64 {
+            build_bookmark_url_map(bmk_norms.view_of())
         } else {
             Map.new()
         }
-        let open_tab_urls = if idx.tabs.len() > 0u64 && idx.bookmarks.len() > 0u64 {
-            build_open_tab_url_set(idx.tabs.view_of())
+        let open_tab_urls = if tab_norms.len() > 0u64 {
+            build_open_tab_url_set(tab_norms.view_of())
         } else {
             Set.new()
         }
-        collect_unified_tabs_topk(mut m, idx.tabs.view_of(), idx.bookmarks.view_of(), bmk_by_url, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 220i64, 20i64, sec_cap, mut top_tab)
-        collect_bookmarks_filtered_topk(mut m, idx.bookmarks.view_of(), open_tab_urls, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 180i64, 20i64, sec_cap, mut top_bmk)
+        collect_unified_tabs_topk(mut m, idx.tabs.view_of(), tab_norms.view_of(), idx.bookmarks.view_of(), bmk_by_url, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 220i64, 20i64, sec_cap, mut top_tab)
+        collect_bookmarks_filtered_topk(mut m, idx.bookmarks.view_of(), bmk_norms.view_of(), open_tab_urls, idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 180i64, 20i64, sec_cap, mut top_bmk)
         collect_file_recs_topk(mut m, 4u8, idx.file_arena.view_of(), idx.files.view_of(), idx.home, "", idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 40i64, 20i64, sec_cap, mut top_file)
         collect_topk(mut m, 5u8, idx.music.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 80i64, 140i64, sec_cap, mut top_mus)
         collect_topk(mut m, 6u8, idx.actions.view_of(), idx.frecency, pick_key, now_sec, term, nb.view_of(), nl, 160i64, 240i64, sec_cap, mut top_act)
@@ -1876,4 +1890,33 @@ test "Unified groups non-empty results in fixed section order capped at 3 per se
     assert unified_section_label(r[9].kind) == "Music"
     assert unified_section_label(r[10].kind) == "Actions"
     assert unified_section_label(r[11].kind) == "Web"
+}
+
+test "Unified open Tab inherits metadata, frecency, and query_picks from all duplicate normalized Bookmarks" {
+    let frec = Frecency {}
+    let b1 = make_entry(.Bookmark, "Typing Site", "Typing · monkeytype.com", "https://monkeytype.com/", "monkeytype.com", "Typing Site Typing monkeytype.com https://monkeytype.com/", false, 0u64, false)
+    let b2 = make_entry(.Bookmark, "Daily Warmup", "Daily · monkeytype.com", "https://monkeytype.com", "monkeytype.com", "Daily Warmup Daily monkeytype.com https://monkeytype.com", false, 0u64, false)
+    frecency_record(mut frec, b2, 2000i64)
+    frecency_record(mut frec, b2, 2000i64)
+    frecency_record_query(mut frec, "daily", b2)
+
+    let t_compete = make_entry(.Tab, "Daily News", "news.dev", "tab-news", "https://news.dev/daily", "Daily News news.dev https://news.dev/daily", false, 0u64, false)
+    let t_mt = make_entry(.Tab, "Monkeytype", "monkeytype.com", "tab-mt", "https://monkeytype.com/", "Monkeytype monkeytype.com https://monkeytype.com/", false, 0u64, false)
+
+    let idx = Index {
+        home: "/home/waltz"
+        tabs: [t_compete, t_mt]
+        bookmarks: [b1, b2]
+        frecency: frec
+    }
+    let m = fuzzy.Matcher.new(.Insensitive)
+
+    // Querying "daily" matches 2nd bookmark's title/folder AND inherits its query_pick + frecency to beat competing tab, suppressing BOTH bookmarks
+    let r = rank_scoped_full(mut m, idx, .Unified, "", "daily", [], "", 2000i64, 20u64)
+    assert r.len() >= 2u64
+    assert (r[0].kind is .Tab) && r[0].value == "tab-mt"
+    assert (r[1].kind is .Tab) && r[1].value == "tab-news"
+    for e in r {
+        assert !(e.kind is .Bookmark)
+    }
 }
