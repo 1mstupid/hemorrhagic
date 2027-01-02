@@ -365,7 +365,7 @@ impl Renderer {
         let caret_max_rel = (field_rect.w - caret_w - 1.0).max(0.0);
         let scroll_x = (caret_rel_x - caret_max_rel).max(0.0);
         let query_y = field_rect.y + (field_rect.h - FONT_LH_BODY) * 0.5;
-        if !local_query.is_empty() {
+        if !local_query.is_empty() && field_rect.w > 0.0 {
             draw_buffer_clipped(
                 &mut self.font_system,
                 &mut self.swash_cache,
@@ -378,15 +378,18 @@ impl Renderer {
                 field_rect,
             );
         }
-        let caret_h = 18.0_f32;
-        let caret_x = (field_rect.x + caret_rel_x - scroll_x).clamp(field_rect.x, field_rect.right() - caret_w);
-        let caret_rect = Rect {
-            x: caret_x,
-            y: field_rect.y + (field_rect.h - caret_h) * 0.5,
-            w: caret_w,
-            h: caret_h,
-        };
-        fill_rounded_rect(&mut pm, caret_rect, caret_w * 0.5, hex_color(&pal.accent), scale);
+        if field_rect.w >= caret_w {
+            let caret_h = 18.0_f32;
+            let caret_max_x = (field_rect.right() - caret_w).max(field_rect.x);
+            let caret_x = (field_rect.x + caret_rel_x - scroll_x).clamp(field_rect.x, caret_max_x);
+            let caret_rect = Rect {
+                x: caret_x,
+                y: field_rect.y + (field_rect.h - caret_h) * 0.5,
+                w: caret_w,
+                h: caret_h,
+            };
+            fill_rounded_rect(&mut pm, caret_rect, caret_w * 0.5, hex_color(&pal.accent), scale);
+        }
 
         // 3. Optional section label, empty state, inline headers, and result rows.
         if let Some(sec_rect) = sec_lbl_rect {
@@ -1743,5 +1746,37 @@ mod tests {
         let x_after_cjk = caret_offset_in_buffer(&buf_u, s, 4);
         assert!((x_mid - x_a).abs() < 1e-3, "mid-UTF8 byte floors to char boundary");
         assert!(x_after_cjk > x_a, "caret after CJK char advances: {x_after_cjk} vs {x_a}");
+    }
+
+    #[test]
+    fn long_status_msg_skips_caret_without_clamp_panic() {
+        let mut renderer = Renderer::new();
+        let mut assets = AssetCache::new();
+        let mut dst = vec![0u8; (PANEL_W * PANEL_H * 4) as usize];
+
+        let mut frame = base_frame(false);
+        frame.status_msg = "status-message-overflow ".repeat(30);
+
+        let hit_empty = renderer.render_main(&frame, "", 0, None, 1, &mut assets, &mut dst);
+        assert!((hit_empty.card_rect.h - 48.0).abs() <= 1.0);
+
+        // With field collapsed to width 0, no accent caret pixel (#89b4fa -> BGRA [0xfa, 0xb4, 0x89, 0xff]) should be drawn.
+        let accent_bgra = [0xfa, 0xb4, 0x89, 0xff];
+        let bar_y0 = (hit_empty.card_rect.y + SHELL_PAD_TOP) as u32;
+        let bar_y1 = bar_y0 + BAR_H as u32;
+        for y in bar_y0..bar_y1 {
+            for x in (hit_empty.card_rect.x as u32)..(hit_empty.card_rect.right() as u32) {
+                assert_ne!(
+                    pixel_at(&dst, PANEL_W, x, y),
+                    accent_bgra,
+                    "unexpected caret pixel at ({x}, {y}) when field width is 0"
+                );
+            }
+        }
+
+        frame.panel_open = true;
+        let hit_nonempty =
+            renderer.render_main(&frame, "hello world", 11, None, 1, &mut assets, &mut dst);
+        assert!(hit_nonempty.card_rect.h > 48.0);
     }
 }
